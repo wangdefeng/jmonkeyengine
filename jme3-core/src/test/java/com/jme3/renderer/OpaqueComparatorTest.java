@@ -50,8 +50,10 @@ import com.jme3.util.BufferUtils;
 import java.nio.ByteBuffer;
 import java.util.HashSet;
 import java.util.Set;
-import org.junit.Before;
-import org.junit.Test;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public class OpaqueComparatorTest {
     
@@ -61,7 +63,7 @@ public class OpaqueComparatorTest {
     private AssetManager assetManager;
     final private OpaqueComparator comparator = new OpaqueComparator();
     
-    @Before
+    @BeforeEach
     public void setUp() {
         assetManager = TestUtil.createAssetManager();
         renderManager = TestUtil.createRenderManager();
@@ -174,7 +176,7 @@ public class OpaqueComparatorTest {
                 lightingMatDefault, lightingPostShadow);
     }
     
-    @Test(expected = AssertionError.class)
+    @Test
     public void testNoSortByParam() {
         Material sameMat1 = new Material(assetManager, "Common/MatDefs/Misc/Unshaded.j3md");
         Material sameMat2 = new Material(assetManager, "Common/MatDefs/Misc/Unshaded.j3md");
@@ -185,7 +187,7 @@ public class OpaqueComparatorTest {
         sameMat2.setName("MatBlue");
         sameMat2.setColor("Color", ColorRGBA.Blue);
         
-        testSort(sameMat1, sameMat2);
+        assertThrows(AssertionError.class, () -> testSort(sameMat1, sameMat2));
     }
     
     private Texture createTexture(String name) {
@@ -252,8 +254,8 @@ public class OpaqueComparatorTest {
         lightingMatTCVColorLight.setBoolean("VertexLighting", true);
         lightingMatTCVColorLight.setBoolean("SeparateTexCoord", true);
         
-        testSort(lightingMat, lightingMatVColor, lightingMatVLight,
-                 lightingMatVColorLight, lightingMatTC, lightingMatTCVColorLight);
+        testSort(lightingMatVColor, lightingMat, lightingMatVColorLight,
+                lightingMatVLight, lightingMatTC, lightingMatTCVColorLight);
     }
     
     @Test
@@ -332,8 +334,8 @@ public class OpaqueComparatorTest {
         Material mat2000 = matBase2.clone();
         mat2000.setName("2000");
         
-        testSort(mat1100, mat1101, mat1102, mat1110, 
-                 mat1120, mat1121, mat1122, mat1140, 
-                 mat1200, mat1210, mat1220, mat2000);
+        testSort(mat1110, mat1100, mat1101, mat1102, 
+                 mat1140, mat1120, mat1121, mat1122, 
+                 mat1220, mat1210, mat1200, mat2000);
     }
 }

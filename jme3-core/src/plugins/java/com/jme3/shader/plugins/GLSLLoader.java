@@ -43,7 +43,7 @@ import java.util.*;
 public class GLSLLoader implements AssetLoader {
 
     private AssetManager assetManager;
-    final private Map<String, ShaderDependencyNode> dependCache = new HashMap<>();
+    private final Map<String, ShaderDependencyNode> dependCache = new HashMap<>();
 
     /**
      * Used to load {@link ShaderDependencyNode}s.
@@ -107,6 +107,9 @@ public class GLSLLoader implements AssetLoader {
                         node.addDependency(sb.length(), dependNode);
                     }
                 } else if (tln.startsWith("#extension ")) {
+                    sbExt.append(ln).append('\n');
+                } else if (tln.startsWith("#version ")) {
+                    // #version must appear before the extensions, so treat it like one.
                     sbExt.append(ln).append('\n');
                 } else {
                     sb.append(ln).append('\n');

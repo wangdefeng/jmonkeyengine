@@ -39,6 +39,9 @@ import com.jme3.audio.openal.EFX;
 import com.jme3.system.JmeContext.Type;
 import com.jme3.texture.Image;
 import com.jme3.texture.image.ColorSpace;
+import com.jme3.util.ByteBufferUtils;
+import com.jme3.util.res.Resources;
+
 import jme3tools.converters.ImageToAwt;
 
 import javax.imageio.IIOImage;
@@ -70,7 +73,7 @@ public class JmeDesktopSystem extends JmeSystemDelegate {
 
     @Override
     public URL getPlatformAssetConfigURL() {
-        return Thread.currentThread().getContextClassLoader().getResource("com/jme3/asset/Desktop.cfg");
+        return Resources.getResource("com/jme3/asset/Desktop.cfg");
     }
     
     private static BufferedImage verticalFlip(BufferedImage original) {
@@ -100,7 +103,7 @@ public class JmeDesktopSystem extends JmeSystemDelegate {
 
     @Override
     public void writeImageFile(OutputStream outStream, String format, ByteBuffer imageData, int width, int height) throws IOException {
-        BufferedImage awtImage = ImageToAwt.convert(new Image(Image.Format.RGBA8, width, height, imageData.duplicate(), ColorSpace.Linear), false, true, 0);
+        BufferedImage awtImage = ImageToAwt.convert(new Image(Image.Format.RGBA8, width, height, ByteBufferUtils.duplicate(imageData), ColorSpace.Linear), false, true, 0);
         awtImage = verticalFlip(awtImage);
 
         ImageWriter writer = ImageIO.getImageWritersByFormatName(format).next();
@@ -214,7 +217,7 @@ public class JmeDesktopSystem extends JmeSystemDelegate {
                 || contextType == JmeContext.Type.Headless) {
             ctx = new NullContext();
             ctx.setSettings(settings);
-        } else if (settings.getRenderer().startsWith("LWJGL")) {
+        } else if (settings.getRenderer().startsWith("LWJGL") || settings.getRenderer().startsWith("ANGLE")) {
             ctx = newContextLwjgl(settings, contextType);
             ctx.setSettings(settings);
         } else if (settings.getRenderer().startsWith("JOGL")) {
@@ -255,18 +258,22 @@ public class JmeDesktopSystem extends JmeSystemDelegate {
         AL al;
         ALC alc;
         EFX efx;
-        if (settings.getAudioRenderer().startsWith("LWJGL")) {
+        String audioRenderer = settings.getAudioRenderer();
+        if (audioRenderer == null) {
+            return null;
+        }
+        if (audioRenderer.startsWith("LWJGL") || AppSettings.OPENAL.equals(audioRenderer)) {
             al = newObject("com.jme3.audio.lwjgl.LwjglAL");
             alc = newObject("com.jme3.audio.lwjgl.LwjglALC");
             efx = newObject("com.jme3.audio.lwjgl.LwjglEFX");
-        } else if (settings.getAudioRenderer().startsWith("JOAL")) {
+        } else if (audioRenderer.startsWith("JOAL")) {
             al = newObject("com.jme3.audio.joal.JoalAL");
             alc = newObject("com.jme3.audio.joal.JoalALC");
             efx = newObject("com.jme3.audio.joal.JoalEFX");
         } else {
             throw new UnsupportedOperationException(
                     "Unrecognizable audio renderer specified: "
-                    + settings.getAudioRenderer());
+                    + audioRenderer);
         }
 
         if (al == null || alc == null || efx == null) {
@@ -285,7 +292,7 @@ public class JmeDesktopSystem extends JmeSystemDelegate {
         logger.log(Level.INFO, getBuildInfo());
         if (!lowPermissions) {
             if (NativeLibraryLoader.isUsingNativeBullet()) {
-                NativeLibraryLoader.loadNativeLibrary("bulletjme", true);
+                NativeLibraryLoader.loadNativeLibrary(NativeLibraries.BulletJme.getName(), true);
             }
         }
     }

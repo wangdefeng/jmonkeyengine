@@ -54,7 +54,8 @@ public abstract class NativeObject implements Cloneable {
                                OBJTYPE_AUDIOBUFFER  = 6,
                                OBJTYPE_AUDIOSTREAM  = 7,
                                OBJTYPE_FILTER       = 8,
-                               OBJTYPE_BO           = 9;
+                               OBJTYPE_BO           = 9,
+                               OBJTYPE_FENCE = 10;
     
     /**
      * The object manager to which this NativeObject is registered to.
@@ -166,6 +167,7 @@ public abstract class NativeObject implements Cloneable {
             obj.objectManager = null;
             obj.id = INVALID_ID;
             obj.updateNeeded = true;
+            obj.weakRef = null;
             return obj;
         } catch (CloneNotSupportedException ex) {
             throw new AssertionError();
@@ -243,6 +245,7 @@ public abstract class NativeObject implements Cloneable {
      * @param <T> the type
      * @return a weak reference (possibly a pre-existing one)
      */
+    @SuppressWarnings("unchecked")
     public <T> WeakReference<T> getWeakRef() {
         if (weakRef == null) {
             weakRef = new WeakReference<>(this);

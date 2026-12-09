@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2022 jMonkeyEngine
+ * Copyright (c) 2009-2024 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -31,34 +31,91 @@
  */
 package com.jme3.scene.plugins.gltf;
 
-import com.google.gson.*;
-import com.google.gson.stream.JsonReader;
-import com.jme3.anim.*;
-import com.jme3.asset.*;
-import com.jme3.material.Material;
-import com.jme3.material.RenderState;
-import com.jme3.math.*;
-import com.jme3.renderer.Camera;
-import com.jme3.renderer.queue.RenderQueue;
-import com.jme3.scene.*;
-import com.jme3.scene.control.CameraControl;
-import com.jme3.scene.mesh.MorphTarget;
-import static com.jme3.scene.plugins.gltf.GltfUtils.*;
-import com.jme3.texture.Texture;
-import com.jme3.texture.Texture2D;
-import com.jme3.util.IntMap;
-import com.jme3.util.mikktspace.MikktspaceTangentGenerator;
-import java.io.*;
+import static com.jme3.scene.plugins.gltf.GltfMaterialData.*;
+import static com.jme3.scene.plugins.gltf.GltfUtils.assertNotNull;
+import static com.jme3.scene.plugins.gltf.GltfUtils.findCommonAncestor;
+import static com.jme3.scene.plugins.gltf.GltfUtils.getAdapterForMaterial;
+import static com.jme3.scene.plugins.gltf.GltfUtils.getAsBoolean;
+import static com.jme3.scene.plugins.gltf.GltfUtils.getAsColor;
+import static com.jme3.scene.plugins.gltf.GltfUtils.getAsFloat;
+import static com.jme3.scene.plugins.gltf.GltfUtils.getAsInteger;
+import static com.jme3.scene.plugins.gltf.GltfUtils.getAsString;
+import static com.jme3.scene.plugins.gltf.GltfUtils.getIndex;
+import static com.jme3.scene.plugins.gltf.GltfUtils.getMagFilter;
+import static com.jme3.scene.plugins.gltf.GltfUtils.getMeshMode;
+import static com.jme3.scene.plugins.gltf.GltfUtils.getMinFilter;
+import static com.jme3.scene.plugins.gltf.GltfUtils.getNumberOfComponents;
+import static com.jme3.scene.plugins.gltf.GltfUtils.getVertexBufferFormat;
+import static com.jme3.scene.plugins.gltf.GltfUtils.getVertexBufferType;
+import static com.jme3.scene.plugins.gltf.GltfUtils.getWrapMode;
+import static com.jme3.scene.plugins.gltf.GltfUtils.padBuffer;
+import static com.jme3.scene.plugins.gltf.GltfUtils.parse;
+import static com.jme3.scene.plugins.gltf.GltfUtils.populateBuffer;
+
+import java.io.BufferedInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UnsupportedEncodingException;
 import java.net.URLDecoder;
 import java.nio.Buffer;
+import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.Map;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
+import com.jme3.anim.AnimClip;
+import com.jme3.anim.AnimComposer;
+import com.jme3.anim.AnimTrack;
+import com.jme3.anim.Armature;
+import com.jme3.anim.Joint;
+import com.jme3.anim.MorphControl;
+import com.jme3.anim.MorphTrack;
+import com.jme3.anim.SkinningControl;
+import com.jme3.anim.TransformTrack;
+import com.jme3.asset.AssetInfo;
+import com.jme3.asset.AssetLoadException;
+import com.jme3.asset.AssetLoader;
+import com.jme3.asset.TextureKey;
+import com.jme3.material.Material;
+import com.jme3.material.RenderState.BlendMode;
+import com.jme3.math.ColorRGBA;
+import com.jme3.math.FastMath;
+import com.jme3.math.Matrix4f;
+import com.jme3.math.Quaternion;
+import com.jme3.math.Transform;
+import com.jme3.math.Vector3f;
+import com.jme3.plugins.json.JsonArray;
+import com.jme3.plugins.json.JsonElement;
+import com.jme3.plugins.json.JsonObject;
+import com.jme3.plugins.json.JsonPrimitive;
+import com.jme3.renderer.Camera;
+import com.jme3.renderer.queue.RenderQueue;
+import com.jme3.scene.CameraNode;
+import com.jme3.scene.Geometry;
+import com.jme3.scene.Mesh;
+import com.jme3.scene.Node;
+import com.jme3.scene.Spatial;
+import com.jme3.scene.VertexBuffer;
+import com.jme3.scene.VertexBuffer.Usage;
+import com.jme3.scene.control.CameraControl;
+import com.jme3.scene.mesh.MorphTarget;
+import com.jme3.texture.Texture;
+import com.jme3.texture.Texture2D;
+import com.jme3.util.BufferInputStream;
+import com.jme3.util.BufferUtils;
+import com.jme3.util.IntMap;
+import com.jme3.util.SafeArrayList;
+import com.jme3.util.mikktspace.MikktspaceTangentGenerator;
+
 /**
- * GLTF 2.0 loader
- * Created by Nehon on 07/08/2017.
+ * GLTF 2.0 loader Created by Nehon on 07/08/2017.
  */
 public class GltfLoader implements AssetLoader {
 
@@ -89,12 +146,19 @@ public class GltfLoader implements AssetLoader {
     private final Vector3fArrayPopulator vector3fArrayPopulator = new Vector3fArrayPopulator();
     private final QuaternionArrayPopulator quaternionArrayPopulator = new QuaternionArrayPopulator();
     private final Matrix4fArrayPopulator matrix4fArrayPopulator = new Matrix4fArrayPopulator();
-    private final Map<String, MaterialAdapter> defaultMaterialAdapters = new HashMap<>();
+    @Deprecated private final Map<String, MaterialAdapter> defaultMaterialAdapters = new HashMap<>();
     private final CustomContentManager customContentManager = new CustomContentManager();
     private boolean useNormalsFlag = false;
 
     Map<SkinData, List<Spatial>> skinnedSpatials = new HashMap<>();
-    IntMap<SkinBuffers> skinBuffers = new IntMap<>();
+    private final IntMap<SkinBuffers> skinBuffers = new IntMap<>();
+
+    private static SafeArrayList<GltfMaterialFactory> materialFactoryList = new SafeArrayList<>(GltfMaterialFactory.class);
+
+    static {
+        materialFactoryList.add(new UnshadedMaterialFactory());
+        materialFactoryList.add(new PBRLightingMaterialFactory());
+    }
 
     public GltfLoader() {
         defaultMaterialAdapters.put("pbrMetallicRoughness", new PBRMetalRoughMaterialAdapter());
@@ -107,7 +171,6 @@ public class GltfLoader implements AssetLoader {
 
     protected Object loadFromStream(AssetInfo assetInfo, InputStream stream) throws IOException {
         try {
-            dataCache.clear();
             info = assetInfo;
             skinnedSpatials.clear();
             rootNode = new Node();
@@ -119,14 +182,15 @@ public class GltfLoader implements AssetLoader {
                 defaultMat.setFloat("Roughness", 1f);
             }
 
-            docRoot = JsonParser.parseReader(new JsonReader(new InputStreamReader(stream))).getAsJsonObject();
+            docRoot = parse(stream);
 
             JsonObject asset = docRoot.getAsJsonObject().get("asset").getAsJsonObject();
             getAsString(asset, "generator");
             String version = getAsString(asset, "version");
             String minVersion = getAsString(asset, "minVersion");
             if (!isSupported(version, minVersion)) {
-                logger.log(Level.SEVERE, "Gltf Loader doesn''t support this gltf version: {0}{1}", new Object[]{version, minVersion != null ? ("/" + minVersion) : ""});
+                logger.log(Level.SEVERE, "Gltf Loader doesn''t support this gltf version: {0}{1}",
+                        new Object[] { version, minVersion != null ? ("/" + minVersion) : "" });
             }
 
             scenes = docRoot.getAsJsonArray("scenes");
@@ -163,7 +227,7 @@ public class GltfLoader implements AssetLoader {
 
             setupControls();
 
-            // only one scene let's not return the root.
+            // only one scene, let's not return the root.
             if (rootNode.getChildren().size() == 1) {
                 Node child = (Node) rootNode.getChild(0);
                 // Migrate lights that were in the parent to the child.
@@ -179,6 +243,27 @@ public class GltfLoader implements AssetLoader {
             throw new AssetLoadException("An error occurred loading " + assetInfo.getKey().getName(), e);
         } finally {
             stream.close();
+            dataCache.clear();
+            skinBuffers.clear();
+            skinnedSpatials.clear();
+            info = null;
+            docRoot = null;
+            rootNode = null;
+            defaultMat = null;
+            accessors = null;
+            bufferViews = null;
+            buffers = null;
+            scenes = null;
+            nodes = null;
+            meshes = null;
+            materials = null;
+            textures = null;
+            images = null;
+            samplers = null;
+            animations = null;
+            skins = null;
+            cameras = null;
+            useNormalsFlag = false;
         }
     }
 
@@ -194,7 +279,7 @@ public class GltfLoader implements AssetLoader {
 
     public void readScenes(JsonPrimitive defaultScene, Node rootNode) throws IOException {
         if (scenes == null) {
-            // no scene... lets handle this later...
+            // no scene... let's handle this later...
             throw new AssetLoadException("Gltf files with no scene is not yet supported");
         }
 
@@ -229,7 +314,7 @@ public class GltfLoader implements AssetLoader {
         Object obj = fetchFromCache("nodes", nodeIndex, Object.class);
         if (obj != null) {
             if (obj instanceof JointWrapper) {
-                // the node can be a previously loaded bone let's return it
+                // the node can be a previously loaded bone, let's return it
                 return obj;
             } else {
                 // If a spatial is referenced several times, it may be attached to different parents,
@@ -248,18 +333,16 @@ public class GltfLoader implements AssetLoader {
             // can split meshes in primitives (some kind of sub meshes),
             // We don't have this in JME, so we have to make one Mesh and one Geometry for each primitive.
             Geometry[] primitives = readMeshPrimitives(meshIndex);
-            if (primitives.length == 1 && children == null) {
-                // only one geometry, let's not wrap it in another node unless the node has children.
-                spatial = primitives[0];
-            } else {
-                // several geometries, let's make a parent Node and attach them to it
-                Node node = new Node();
-                for (Geometry primitive : primitives) {
-                    node.attachChild(primitive);
-                }
-                spatial = node;
+
+            Node node = new Node();
+            for (Geometry primitive : primitives) {
+                node.attachChild(primitive);
             }
-            spatial.setName(readMeshName(meshIndex));
+
+            node.setName(readMeshName(meshIndex));
+
+            spatial = new Node();
+            ((Node) spatial).attachChild(node);
 
         } else {
             // no mesh, we have a node. Can be a camera node or a regular node.
@@ -330,32 +413,25 @@ public class GltfLoader implements AssetLoader {
             for (int i = 0; i < tmpArray.length; i++) {
                 tmpArray[i] = matrix.get(i).getAsFloat();
             }
-            // creates a row major matrix from color major data
+            // creates a row-major matrix from column-major data
             Matrix4f mat = new Matrix4f(tmpArray);
             transform.fromTransformMatrix(mat);
             return transform;
         }
-        // no matrix transforms: no transforms or transforms givens as translation/rotation/scale
+        // no matrix transforms: no transforms or transforms given as translation/rotation/scale
         JsonArray translation = nodeData.getAsJsonArray("translation");
         if (translation != null) {
-            transform.setTranslation(
-                    translation.get(0).getAsFloat(),
-                    translation.get(1).getAsFloat(),
+            transform.setTranslation(translation.get(0).getAsFloat(), translation.get(1).getAsFloat(),
                     translation.get(2).getAsFloat());
         }
         JsonArray rotation = nodeData.getAsJsonArray("rotation");
         if (rotation != null) {
-            transform.setRotation(new Quaternion(
-                    rotation.get(0).getAsFloat(),
-                    rotation.get(1).getAsFloat(),
-                    rotation.get(2).getAsFloat(),
-                    rotation.get(3).getAsFloat()));
+            transform.setRotation(new Quaternion(rotation.get(0).getAsFloat(), rotation.get(1).getAsFloat(),
+                    rotation.get(2).getAsFloat(), rotation.get(3).getAsFloat()));
         }
         JsonArray scale = nodeData.getAsJsonArray("scale");
         if (scale != null) {
-            transform.setScale(
-                    scale.get(0).getAsFloat(),
-                    scale.get(1).getAsFloat(),
+            transform.setScale(scale.get(0).getAsFloat(), scale.get(1).getAsFloat(),
                     scale.get(2).getAsFloat());
         }
 
@@ -364,141 +440,141 @@ public class GltfLoader implements AssetLoader {
 
     public Geometry[] readMeshPrimitives(int meshIndex) throws IOException {
         Geometry[] geomArray = (Geometry[]) fetchFromCache("meshes", meshIndex, Object.class);
-        if (geomArray != null) {
-            // cloning the geoms.
-            Geometry[] geoms = new Geometry[geomArray.length];
-            for (int i = 0; i < geoms.length; i++) {
-                geoms[i] = geomArray[i].clone(false);
-            }
-            return geoms;
-        }
-        JsonObject meshData = meshes.get(meshIndex).getAsJsonObject();
-        JsonArray primitives = meshData.getAsJsonArray("primitives");
-        assertNotNull(primitives, "Can't find any primitives in mesh " + meshIndex);
-        String name = getAsString(meshData, "name");
+        if (geomArray == null) {
+            JsonObject meshData = meshes.get(meshIndex).getAsJsonObject();
+            JsonArray primitives = meshData.getAsJsonArray("primitives");
+            assertNotNull(primitives, "Can't find any primitives in mesh " + meshIndex);
+            String name = getAsString(meshData, "name");
 
-        geomArray = new Geometry[primitives.size()];
-        int index = 0;
-        for (JsonElement primitive : primitives) {
-            JsonObject meshObject = primitive.getAsJsonObject();
-            Mesh mesh = new Mesh();
-            addToCache("mesh", 0, mesh, 1);
-            Integer mode = getAsInteger(meshObject, "mode");
-            mesh.setMode(getMeshMode(mode));
-            Integer indices = getAsInteger(meshObject, "indices");
-            if (indices != null) {
-                mesh.setBuffer(readAccessorData(indices, new VertexBufferPopulator(VertexBuffer.Type.Index)));
-            }
-            JsonObject attributes = meshObject.getAsJsonObject("attributes");
-            assertNotNull(attributes, "No attributes defined for mesh " + mesh);
-
-            skinBuffers.clear();
-
-            for (Map.Entry<String, JsonElement> entry : attributes.entrySet()) {
-                // special case for joints and weights buffer.
-                // If there are more than 4 bones per vertex, there might be several of them
-                // we need to read them all and to keep only the 4 that have the most weight on the vertex.
-                String bufferType = entry.getKey();
-                if (bufferType.startsWith("JOINTS")) {
-                    SkinBuffers buffs = getSkinBuffers(bufferType);
-                    SkinBuffers buffer
-                            = readAccessorData(entry.getValue().getAsInt(), new JointArrayPopulator());
-                    buffs.joints = buffer.joints;
-                    buffs.componentSize = buffer.componentSize;
-                } else if (bufferType.startsWith("WEIGHTS")) {
-                    SkinBuffers buffs = getSkinBuffers(bufferType);
-                    buffs.weights = readAccessorData(entry.getValue().getAsInt(), new FloatArrayPopulator());
-                } else {
-                    VertexBuffer vb = readAccessorData(entry.getValue().getAsInt(),
-                            new VertexBufferPopulator(getVertexBufferType(bufferType)));
-                    if (vb != null) {
-                        mesh.setBuffer(vb);
-                    }
+            geomArray = new Geometry[primitives.size()];
+            int index = 0;
+            for (JsonElement primitive : primitives) {
+                JsonObject meshObject = primitive.getAsJsonObject();
+                Mesh mesh = new Mesh();
+                addToCache("mesh", 0, mesh, 1);
+                Integer mode = getAsInteger(meshObject, "mode");
+                mesh.setMode(getMeshMode(mode));
+                Integer indices = getAsInteger(meshObject, "indices");
+                if (indices != null) {
+                    mesh.setBuffer(
+                            readAccessorData(indices, new VertexBufferPopulator(VertexBuffer.Type.Index)));
                 }
-            }
-            handleSkinningBuffers(mesh, skinBuffers);
+                JsonObject attributes = meshObject.getAsJsonObject("attributes");
+                assertNotNull(attributes, "No attributes defined for mesh " + mesh);
 
-            if (mesh.getBuffer(VertexBuffer.Type.BoneIndex) != null) {
-                // the mesh has some skinning let's create needed buffers for HW skinning
-                // creating empty buffers for HW skinning
-                // the buffers will be setup if ever used.
-                VertexBuffer weightsHW = new VertexBuffer(VertexBuffer.Type.HWBoneWeight);
-                VertexBuffer indicesHW = new VertexBuffer(VertexBuffer.Type.HWBoneIndex);
-                // setting usage to cpuOnly so that the buffer is not sent empty to the GPU
-                indicesHW.setUsage(VertexBuffer.Usage.CpuOnly);
-                weightsHW.setUsage(VertexBuffer.Usage.CpuOnly);
-                mesh.setBuffer(weightsHW);
-                mesh.setBuffer(indicesHW);
-                mesh.generateBindPose();
-            }
+                boolean useVertexColors = false;
 
-            // Read morph target names
-            LinkedList<String> targetNames = new LinkedList<>();
-            if (meshData.has("extras") && meshData.getAsJsonObject("extras").has("targetNames")) {
-                JsonArray targetNamesJson = meshData.getAsJsonObject("extras").getAsJsonArray("targetNames");
-                for (JsonElement target : targetNamesJson) {
-                    targetNames.add(target.getAsString());
-                }
-            }
+                skinBuffers.clear();
 
-            // Read morph targets
-            JsonArray targets = meshObject.getAsJsonArray("targets");
-            if (targets != null) {
-                for (JsonElement target : targets) {
-                    MorphTarget morphTarget = new MorphTarget();
-                    if (targetNames.size() > 0) {
-                        morphTarget.setName(targetNames.pop());
-                    }
-                    for (Map.Entry<String, JsonElement> entry : target.getAsJsonObject().entrySet()) {
-                        String bufferType = entry.getKey();
-                        VertexBuffer.Type type = getVertexBufferType(bufferType);
+                for (Map.Entry<String, JsonElement> entry : attributes.entrySet()) {
+                    // special case for joints and weights buffer.
+                    // If there are more than 4 bones per vertex, there might be several of them
+                    // we need to read them all and to keep only the 4 that have the most weight on the
+                    // vertex.
+                    String bufferType = entry.getKey();
+                    if (bufferType.startsWith("JOINTS")) {
+                        SkinBuffers buffs = getSkinBuffers(bufferType);
+                        SkinBuffers buffer = readAccessorData(entry.getValue().getAsInt(),
+                                new JointArrayPopulator());
+                        buffs.joints = buffer.joints;
+                        buffs.componentSize = buffer.componentSize;
+                    } else if (bufferType.startsWith("WEIGHTS")) {
+                        SkinBuffers buffs = getSkinBuffers(bufferType);
+                        buffs.weights = readAccessorData(entry.getValue().getAsInt(),
+                                new FloatArrayPopulator());
+                    } else {
                         VertexBuffer vb = readAccessorData(entry.getValue().getAsInt(),
-                                new VertexBufferPopulator(type));
+                                new VertexBufferPopulator(getVertexBufferType(bufferType)));
                         if (vb != null) {
-                            morphTarget.setBuffer(type, (FloatBuffer) vb.getData());
+                            mesh.setBuffer(vb);
                         }
                     }
-                    mesh.addMorphTarget(morphTarget);
+                    // if the color buffer is used, we will need to enable vertex colors on the material
+                    if (bufferType.startsWith("COLOR")) {
+                        useVertexColors = true;
+                    }
                 }
+                postProcessSkinning(mesh);
+
+                // Read morph target names
+                LinkedList<String> targetNames = new LinkedList<>();
+                if (meshData.has("extras") && meshData.getAsJsonObject("extras").has("targetNames")) {
+                    JsonArray targetNamesJson = meshData.getAsJsonObject("extras")
+                            .getAsJsonArray("targetNames");
+                    for (JsonElement target : targetNamesJson) {
+                        targetNames.add(target.getAsString());
+                    }
+                }
+
+                // Read morph targets
+                JsonArray targets = meshObject.getAsJsonArray("targets");
+                if (targets != null) {
+                    for (JsonElement target : targets) {
+                        MorphTarget morphTarget = new MorphTarget();
+                        if (targetNames.size() > 0) {
+                            morphTarget.setName(targetNames.pop());
+                        }
+                        for (Map.Entry<String, JsonElement> entry : target.getAsJsonObject().entrySet()) {
+                            String bufferType = entry.getKey();
+                            VertexBuffer.Type type = getVertexBufferType(bufferType);
+                            VertexBuffer vb = readAccessorData(entry.getValue().getAsInt(),
+                                    new VertexBufferPopulator(type));
+                            if (vb != null) {
+                                morphTarget.setBuffer(type, (FloatBuffer) vb.getData());
+                            }
+                        }
+                        mesh.addMorphTarget(morphTarget);
+                    }
+                }
+
+                // Read mesh extras
+                mesh = customContentManager.readExtensionAndExtras("primitive", meshObject, mesh);
+                Geometry geom = new Geometry(null, mesh);
+
+                Integer materialIndex = getAsInteger(meshObject, "material");
+                if (materialIndex == null) {
+                    // Create a new default material
+                    Material material = defaultMat.clone();
+                    material.setBoolean("UseVertexColor", useVertexColors);
+                    geom.setMaterial(material);
+
+                } else {
+                    useNormalsFlag = false;
+                    Material material = readMaterial(materialIndex, useVertexColors);
+                    geom.setMaterial(material);
+                    BlendMode blendMode = material.getAdditionalRenderState().getBlendMode();
+                    if (blendMode == BlendMode.Alpha || blendMode == BlendMode.AlphaAdditive) {
+                        // Alpha blending is enabled for this material. Let's place the geom in the
+                        // transparent bucket.
+                        geom.setQueueBucket(RenderQueue.Bucket.Transparent);
+                    }
+                    if (useNormalsFlag && mesh.getBuffer(VertexBuffer.Type.Tangent) == null) {
+                        // No tangent buffer, but there is a normal map, we have to generate them using
+                        // MikktSpace
+                        MikktspaceTangentGenerator.generate(geom);
+                    }
+                }
+
+                geom.setName(name + "_" + index);
+
+                geom.updateModelBound();
+                geomArray[index] = geom;
+                index++;
             }
 
-            // Read mesh extras
-            mesh = customContentManager.readExtensionAndExtras("primitive", meshObject, mesh);
-            Geometry geom = new Geometry(null, mesh);
+            geomArray = customContentManager.readExtensionAndExtras("mesh", meshData, geomArray);
 
-            Integer materialIndex = getAsInteger(meshObject, "material");
-            if (materialIndex == null) {
-                geom.setMaterial(defaultMat);
-            } else {
-                useNormalsFlag = false;
-                geom.setMaterial(readMaterial(materialIndex));
-                if (geom.getMaterial().getAdditionalRenderState().getBlendMode()
-                        == RenderState.BlendMode.Alpha) {
-                    // Alpha blending is enabled for this material. Let's place the geom in the transparent bucket.
-                    geom.setQueueBucket(RenderQueue.Bucket.Transparent);
-                }
-                if (useNormalsFlag && mesh.getBuffer(VertexBuffer.Type.Tangent) == null) {
-                    // No tangent buffer, but there is a normal map, we have to generate them using MiiktSpace
-                    MikktspaceTangentGenerator.generate(geom);
-                }
-            }
-
-            if (name != null) {
-                geom.setName(name + (primitives.size() > 1 ? ("_" + index) : ""));
-            }
-
-            geom.updateModelBound();
-            geomArray[index] = geom;
-            index++;
+            addToCache("meshes", meshIndex, geomArray, meshes.size());
         }
-
-        geomArray = customContentManager.readExtensionAndExtras("mesh", meshData, geomArray);
-
-        addToCache("meshes", meshIndex, geomArray, meshes.size());
-        return geomArray;
+        // cloning the geoms.
+        Geometry[] geoms = new Geometry[geomArray.length];
+        for (int i = 0; i < geoms.length; i++) {
+            geoms[i] = geomArray[i].clone(false);
+        }
+        return geoms;
     }
 
-    private SkinBuffers getSkinBuffers(String bufferType) {
+    SkinBuffers getSkinBuffers(String bufferType) {
         int bufIndex = getIndex(bufferType);
         SkinBuffers buffs = skinBuffers.get(bufIndex);
         if (buffs == null) {
@@ -506,6 +582,50 @@ public class GltfLoader implements AssetLoader {
             skinBuffers.put(bufIndex, buffs);
         }
         return buffs;
+    }
+
+    /**
+     * Perform the post-processing on the given mesh that is required for the skinning to work properly, after
+     * the mesh information was read from the glTF input.
+     * 
+     * Many details are unspecified here. But this is what had originally been done after reading the skinning
+     * information for a mesh primitive. Now it is also called after any Draco-encoded data was decoded (which
+     * may have updated the skinning data with the Draco-decoded data).
+     * 
+     * @param mesh
+     *            The mesh
+     */
+    void postProcessSkinning(Mesh mesh) {
+        GltfUtils.handleSkinningBuffers(mesh, skinBuffers);
+        if (mesh.getBuffer(VertexBuffer.Type.BoneIndex) != null) {
+            // the mesh has some skinning, let's create needed buffers for HW skinning
+            // creating empty buffers for HW skinning
+            // the buffers will be set up if ever used.
+            // setting usage to cpuOnly so that the buffer is not sent empty to the GPU
+            ensureBuffer(mesh, VertexBuffer.Type.HWBoneIndex, VertexBuffer.Usage.CpuOnly);
+            ensureBuffer(mesh, VertexBuffer.Type.HWBoneWeight, VertexBuffer.Usage.CpuOnly);
+            mesh.generateBindPose();
+        }
+    }
+
+    /**
+     * Ensure that the given mesh has a buffer with the given type.
+     * 
+     * If it does not yet have a buffer with the given type, then
+     * a new buffer with the given type and usage is created and
+     * assigned to the mesh.
+     * 
+     * @param mesh The mesh
+     * @param type The type
+     * @param usage The usage
+     */
+    private static void ensureBuffer(Mesh mesh, VertexBuffer.Type type, Usage usage) {
+        if (mesh.getBuffer(type) != null) {
+            return;
+        }
+        VertexBuffer vb = new VertexBuffer(type);
+        vb.setUsage(usage);
+        mesh.setBuffer(vb);
     }
 
     private <R> R readAccessorData(int accessorIndex, Populator<R> populator) throws IOException {
@@ -546,11 +666,15 @@ public class GltfLoader implements AssetLoader {
         // Not sure it's useful for us, but I guess it's useful when you map data directly to the GPU.
         // int target = getAsInteger(bufferView, "target", 0);
 
-        byte[] data = readData(bufferIndex);
+        ByteBuffer data = readData(bufferIndex);
         data = customContentManager.readExtensionAndExtras("bufferView", bufferView, data);
 
+        if (!(data instanceof ByteBuffer)) {
+            throw new IOException("Buffer data is not a NIO Buffer");
+        }
+
         if (store == null) {
-            store = new byte[byteLength];
+            store = BufferUtils.createByteBuffer(byteLength);
         }
 
         if (count == -1) {
@@ -562,14 +686,93 @@ public class GltfLoader implements AssetLoader {
         return store;
     }
 
-    public byte[] readData(int bufferIndex) throws IOException {
+    public Buffer viewBuffer(Integer bufferViewIndex, int byteOffset, int count, int numComponents,
+            VertexBuffer.Format originalFormat, VertexBuffer.Format targetFormat) throws IOException {
+        JsonObject bufferView = bufferViews.get(bufferViewIndex).getAsJsonObject();
+        Integer bufferIndex = getAsInteger(bufferView, "buffer");
+        assertNotNull(bufferIndex, "No buffer defined for bufferView " + bufferViewIndex);
+        int bvByteOffset = getAsInteger(bufferView, "byteOffset", 0);
+        Integer byteLength = getAsInteger(bufferView, "byteLength");
+        assertNotNull(byteLength, "No byte length defined for bufferView " + bufferViewIndex);
+        int byteStride = getAsInteger(bufferView, "byteStride", 0);
+
+        ByteBuffer data = readData(bufferIndex);
+        data = customContentManager.readExtensionAndExtras("bufferView", bufferView, data);
+
+        if (!(data instanceof ByteBuffer)) {
+            throw new IOException("Buffer data is not a NIO Buffer");
+        }
+
+        if (count == -1) {
+            count = byteLength;
+        }
+
+        return GltfUtils.getBufferView(data, byteOffset + bvByteOffset, count, byteStride, numComponents,
+                originalFormat, targetFormat);
+
+    }
+
+    /**
+     * Returns the JSON object that represents the buffer view with the specified index in the glTF JSON.
+     * 
+     * @param index
+     *            The buffer view index
+     * @return The buffer view as a JSON object
+     * @throws AssetLoadException
+     *             If the index is negative or not smaller than the number of buffer views in the glTF JSON
+     */
+    JsonObject getBufferView(int index) {
+        assertNotNull(bufferViews, "No buffer views when trying to access buffer view with index " + index);
+        validateIndex("bufferView", index, bufferViews.size());
+        JsonObject bufferView = bufferViews.get(index).getAsJsonObject();
+        return bufferView;
+    }
+
+    /**
+     * Returns the JSON object that represents the accessor with the specified index in the glTF JSON.
+     * 
+     * @param index
+     *            The accessor index
+     * @return The accessor as a JSON object
+     * @throws AssetLoadException
+     *             If the index is negative or not smaller than the number of accessors in the glTF JSON
+     */
+    JsonObject getAccessor(int index) {
+        assertNotNull(accessors, "No accessors when trying to access accessor with index " + index);
+        validateIndex("accessor", index, accessors.size());
+        JsonObject accessor = accessors.get(index).getAsJsonObject();
+        return accessor;
+    }
+
+    /**
+     * Ensure that the given index is valid for the specified size, and throw an exception of this is not the
+     * case.
+     * 
+     * @param name
+     *            The name of the index
+     * @param index
+     *            The index
+     * @param size
+     *            The size
+     * @throws AssetLoadException
+     *             If the index is negative or not smaller than the size
+     */
+    private static void validateIndex(String name, int index, int size) {
+        if (index < 0 || index >= size) {
+            throw new AssetLoadException(
+                    "The " + name + " index must be positive and smaller than " + size + ", but is " + index);
+        }
+    }
+
+    public ByteBuffer readData(int bufferIndex) throws IOException {
         assertNotNull(buffers, "No buffer defined");
+        validateIndex("buffer", bufferIndex, buffers.size());
 
         JsonObject buffer = buffers.get(bufferIndex).getAsJsonObject();
         String uri = getAsString(buffer, "uri");
         Integer bufferLength = getAsInteger(buffer, "byteLength");
         assertNotNull(bufferLength, "No byteLength defined for buffer " + bufferIndex);
-        byte[] data = (byte[]) fetchFromCache("buffers", bufferIndex, Object.class);
+        ByteBuffer data = (ByteBuffer) fetchFromCache("buffers", bufferIndex, Object.class);
         if (data != null) {
             return data;
         }
@@ -581,12 +784,13 @@ public class GltfLoader implements AssetLoader {
         return data;
     }
 
-    protected byte[] getBytes(int bufferIndex, String uri, Integer bufferLength) throws IOException {
-        byte[] data;
+    protected ByteBuffer getBytes(int bufferIndex, String uri, Integer bufferLength) throws IOException {
+        ByteBuffer data;
         if (uri != null) {
             if (uri.startsWith("data:")) {
                 // base 64 embed data
-                data = Base64.getDecoder().decode(uri.substring(uri.indexOf(",") + 1));
+                data = BufferUtils
+                        .createByteBuffer(Base64.getDecoder().decode(uri.substring(uri.indexOf(",") + 1)));
             } else {
                 // external file let's load it
                 String decoded = decodeUri(uri);
@@ -596,20 +800,88 @@ public class GltfLoader implements AssetLoader {
                 }
 
                 BinDataKey key = new BinDataKey(info.getKey().getFolder() + decoded);
-                InputStream input = (InputStream) info.getManager().loadAsset(key);
-                data = new byte[bufferLength];
-                DataInputStream dataStream = new DataInputStream(input);
-                dataStream.readFully(data);
-                dataStream.close();
+                try (InputStream input = (InputStream) info.getManager().loadAsset(key)) {
+                    data = BufferUtils.createByteBuffer(bufferLength);
+                    GltfUtils.readToByteBuffer(input, data, bufferLength);
+                }
+
             }
         } else {
-            // no URI this should not happen in a gltf file, only in glb files.
+            // no URI, this should not happen in a gltf file, only in glb files.
             throw new AssetLoadException("Buffer " + bufferIndex + " has no uri");
         }
         return data;
     }
 
-    public Material readMaterial(int materialIndex) throws IOException {
+    public Material readMaterial(int materialIndex, boolean usesVertexColors) throws IOException {
+        // Fallback to the old material adapter system, if the legacy flag is set.
+        if (GltfUtils.isMaterialAdaptersEnabled(info)) {
+            return readMaterialUsingMaterialAdapters(materialIndex, usesVertexColors);
+        }
+
+        assertNotNull(materials, "There is no material defined yet a mesh references one");
+        JsonObject materialJson = materials.get(materialIndex).getAsJsonObject();
+
+        GltfMaterialData gltfMaterialData = readStandardMaterialParameters(materialJson);
+        gltfMaterialData.setHasVertexColors(usesVertexColors);
+        gltfMaterialData = customContentManager.readExtensionAndExtras("material", materialJson, gltfMaterialData);
+        return createMaterial(gltfMaterialData, materialIndex);
+    }
+
+    protected GltfMaterialData readStandardMaterialParameters(JsonObject materialJson) throws IOException {
+        GltfMaterialData gltfMaterialData = new GltfMaterialData();
+        gltfMaterialData.setGltfParam(MATERIAL_NAME_PARAM, getAsString(materialJson, "name"));
+
+        JsonObject pbrMetallicRoughnessJson = materialJson.getAsJsonObject("pbrMetallicRoughness");
+        if (pbrMetallicRoughnessJson != null) {
+            gltfMaterialData.setGltfParam(BASE_COLOR_PARAM, getAsColor(pbrMetallicRoughnessJson, "baseColorFactor"));
+            gltfMaterialData.setGltfParam(BASE_COLOR_TEXTURE_PARAM, getAsTexture2D(pbrMetallicRoughnessJson, "baseColorTexture"));
+            gltfMaterialData.setGltfParam(METALLIC_FACTOR_PARAM, getAsFloat(pbrMetallicRoughnessJson, "metallicFactor"));
+            gltfMaterialData.setGltfParam(ROUGHNESS_FACTOR_PARAM, getAsFloat(pbrMetallicRoughnessJson, "roughnessFactor"));
+            gltfMaterialData.setGltfParam(METALLIC_ROUGHNESS_TEXTURE_PARAM, getAsTexture2D(pbrMetallicRoughnessJson, "metallicRoughnessTexture"));
+        }
+
+        JsonObject normalTextureJson = materialJson.getAsJsonObject("normalTexture");
+        if (normalTextureJson != null) {
+            gltfMaterialData.setGltfParam(NORMAL_TEXTURE_PARAM, readTexture(normalTextureJson));
+            gltfMaterialData.setGltfParam(NORMAL_SCALE_PARAM, getAsFloat(normalTextureJson, "scale"));
+            useNormalsFlag = true;
+        }
+
+        JsonObject occlusionTextureJson = materialJson.getAsJsonObject("occlusionTexture");
+        if (occlusionTextureJson != null) {
+            gltfMaterialData.setGltfParam(OCCLUSION_TEXTURE_PARAM, readTexture(occlusionTextureJson));
+            gltfMaterialData.setGltfParam(OCCLUSION_TEXTURE_STRENGTH_PARAM, getAsFloat(occlusionTextureJson, "strength"));
+        }
+
+        gltfMaterialData.setGltfParam(EMISSIVE_TEXTURE_PARAM, getAsTexture2D(materialJson, "emissiveTexture"));
+        gltfMaterialData.setGltfParam(EMISSIVE_COLOR_PARAM, getAsColor(materialJson, "emissiveFactor"));
+
+        String alphaMode = getAsString(materialJson, "alphaMode");
+        gltfMaterialData.setGltfParam(ALPHA_MODE_PARAM, alphaMode);
+        if ("MASK".equals(alphaMode)) {
+            gltfMaterialData.setGltfParam(ALPHA_CUTOFF_PARAM, getAsFloat(materialJson, "alphaCutoff"));
+        }
+
+        gltfMaterialData.setGltfParam(DOUBLE_SIDED_PARAM, getAsBoolean(materialJson, "doubleSided"));
+
+        return gltfMaterialData;
+    }
+
+    protected Material createMaterial(GltfMaterialData gltfMaterialData, int materialIndex) {
+        for (GltfMaterialFactory gltfMaterialFactory : materialFactoryList) {
+            if (gltfMaterialFactory.accepts(info.getKey(), gltfMaterialData)) {
+                return gltfMaterialFactory.createMaterial(info.getManager(), info.getKey(), gltfMaterialData);
+            }
+        }
+
+        logger.log(Level.WARNING, "Couldn't find any matching GltfMaterialFactory for material " + materialIndex);
+        useNormalsFlag = false;
+        return defaultMat;
+    }
+
+    @Deprecated
+    protected Material readMaterialUsingMaterialAdapters(int materialIndex, boolean usesVertexColors) throws IOException {
         assertNotNull(materials, "There is no material defined yet a mesh references one");
 
         JsonObject matData = materials.get(materialIndex).getAsJsonObject();
@@ -644,7 +916,8 @@ public class GltfLoader implements AssetLoader {
             adapter.setParam("metallicRoughnessTexture",
                     readTexture(pbrMat.getAsJsonObject("metallicRoughnessTexture")));
             JsonObject metallicRoughnessJson = pbrMat.getAsJsonObject("metallicRoughnessTexture");
-            metallicRoughnessIndex = metallicRoughnessJson != null ? getAsInteger(metallicRoughnessJson, "index") : null;            
+            metallicRoughnessIndex = metallicRoughnessJson != null ? getAsInteger(metallicRoughnessJson,
+                    "index") : null;
         }
 
         adapter.getMaterial().setName(getAsString(matData, "name"));
@@ -659,15 +932,29 @@ public class GltfLoader implements AssetLoader {
         adapter.setParam("normalTexture", normal);
         if (normal != null) {
             useNormalsFlag = true;
+
+            JsonObject normalTexture = matData.getAsJsonObject("normalTexture");
+            Float normalScale = getAsFloat(normalTexture, "scale");
+            if (normalScale != null) {
+                adapter.setParam("normalScale", normalScale);
+            }
         }
         JsonObject occlusionJson = matData.getAsJsonObject("occlusionTexture");
         Integer occlusionIndex = occlusionJson != null ? getAsInteger(occlusionJson, "index") : null;
         if (occlusionIndex != null && occlusionIndex.equals(metallicRoughnessIndex)) {
             adapter.getMaterial().setBoolean("AoPackedInMRMap", true);
-        } else {        
+        } else {
             adapter.setParam("occlusionTexture", readTexture(matData.getAsJsonObject("occlusionTexture")));
         }
+
+        Float occlusionStrength = occlusionJson != null ? getAsFloat(occlusionJson, "strength") : null;
+        if (occlusionStrength != null) {
+            adapter.setParam("occlusionStrength", occlusionStrength);
+        }
+
         adapter.setParam("emissiveTexture", readTexture(matData.getAsJsonObject("emissiveTexture")));
+
+        adapter.setParam("usesVertexColors", usesVertexColors);
 
         return adapter.getMaterial();
     }
@@ -686,7 +973,7 @@ public class GltfLoader implements AssetLoader {
             assertNotNull(type, "No type defined for camera");
             JsonObject camData = camObj.getAsJsonObject(type);
             if (type.equals("perspective")) {
-                float aspectRatio = getAsFloat(camData, "aspectRation", 1f);
+                float aspectRatio = getAsFloat(camData, "aspectRatio", 1f);
                 Float yfov = getAsFloat(camData, "yfov");
                 assertNotNull(yfov, "No yfov for perspective camera");
                 Float zNear = getAsFloat(camData, "znear");
@@ -716,6 +1003,10 @@ public class GltfLoader implements AssetLoader {
         }
     }
 
+    protected Texture2D getAsTexture2D(JsonObject jsonObject, String textureName) throws IOException {
+        return readTexture(jsonObject.getAsJsonObject(textureName));
+    }
+
     public Texture2D readTexture(JsonObject texture) throws IOException {
         return readTexture(texture, false);
     }
@@ -728,11 +1019,23 @@ public class GltfLoader implements AssetLoader {
         assertNotNull(textureIndex, "Texture has no index");
         assertNotNull(textures, "There are no textures, yet one is referenced by a material");
 
-        JsonObject textureData = textures.get(textureIndex).getAsJsonObject();
-        Integer sourceIndex = getAsInteger(textureData, "source");
-        Integer samplerIndex = getAsInteger(textureData, "sampler");
+        Texture2D texture2d = fetchFromCache("textures", textureIndex, Texture2D.class);
+        if (texture2d != null) {
+            return texture2d;
+        }
 
-        Texture2D texture2d = readImage(sourceIndex, flip);
+        JsonObject textureData = textures.get(textureIndex).getAsJsonObject();
+        
+        Integer sourceIndex = getAsInteger(textureData, "source");
+
+        sourceIndex = this.customContentManager.readExtensionAndExtras("texture_source", textureData, sourceIndex);
+        assertNotNull(sourceIndex, "Texture has no source");
+
+
+        Integer samplerIndex = getAsInteger(textureData, "sampler");
+        assertNotNull(sourceIndex, "Texture has no source");
+
+        texture2d = readImage(sourceIndex, flip);
 
         if (samplerIndex != null) {
             texture2d = readSampler(samplerIndex, texture2d);
@@ -741,6 +1044,8 @@ public class GltfLoader implements AssetLoader {
         }
 
         texture2d = customContentManager.readExtensionAndExtras("texture", texture, texture2d);
+
+        addToCache("textures", textureIndex, texture2d, textures.size());
 
         return texture2d;
     }
@@ -758,19 +1063,24 @@ public class GltfLoader implements AssetLoader {
         if (uri == null) {
             assertNotNull(bufferView, "Image " + sourceIndex + " should either have an uri or a bufferView");
             assertNotNull(mimeType, "Image " + sourceIndex + " should have a mimeType");
-            byte[] data = (byte[]) readBuffer(bufferView, 0, -1, null, 1, VertexBuffer.Format.Byte);
+            ByteBuffer data = (ByteBuffer) viewBuffer(bufferView, 0, -1, 1, VertexBuffer.Format.Byte,
+                    VertexBuffer.Format.Byte);
+
             String extension = mimeType.split("/")[1];
             TextureKey key = new TextureKey("image" + sourceIndex + "." + extension, flip);
-            result = (Texture2D) info.getManager().loadAssetFromStream(key, new ByteArrayInputStream(data));
-
+            try (BufferedInputStream bis = new BufferedInputStream(new BufferInputStream(data))) {
+                result = (Texture2D) info.getManager().loadAssetFromStream(key, bis);
+            }
         } else if (uri.startsWith("data:")) {
             // base64 encoded image
             String[] uriInfo = uri.split(",");
-            byte[] data = Base64.getDecoder().decode(uriInfo[1]);
+            ByteBuffer data = BufferUtils.createByteBuffer(Base64.getDecoder().decode(uriInfo[1]));
             String headerInfo = uriInfo[0].split(";")[0];
             String extension = headerInfo.split("/")[1];
             TextureKey key = new TextureKey("image" + sourceIndex + "." + extension, flip);
-            result = (Texture2D) info.getManager().loadAssetFromStream(key, new ByteArrayInputStream(data));
+            try (BufferedInputStream bis = new BufferedInputStream(new BufferInputStream(data))) {
+                result = (Texture2D) info.getManager().loadAssetFromStream(key, bis);
+            }
         } else {
             // external file image
             String decoded = decodeUri(uri);
@@ -803,13 +1113,13 @@ public class GltfLoader implements AssetLoader {
                 continue;
             }
             assertNotNull(targetPath, "No target path for channel");
-//
-//            if (targetPath.equals("weights")) {
-//                // Morph animation, not implemented in JME, let's warn the user and skip the channel
-//                logger.log(Level.WARNING,
-//                    "Morph animation is not supported by JME yet, skipping animation track");
-//                continue;
-//            }
+            //
+            // if (targetPath.equals("weights")) {
+            // // Morph animation, not implemented in JME, let's warn the user and skip the channel
+            // logger.log(Level.WARNING,
+            // "Morph animation is not supported by JME yet, skipping animation track");
+            // continue;
+            // }
 
             TrackData trackData = tracks[targetNode];
             if (trackData == null) {
@@ -826,6 +1136,7 @@ public class GltfLoader implements AssetLoader {
             assertNotNull(dataIndex, "No output accessor Provided for animation sampler");
 
             String interpolation = getAsString(sampler, "interpolation");
+            boolean cubicSpline = "CUBICSPLINE".equals(interpolation);
             if (interpolation == null || !interpolation.equals("LINEAR")) {
                 // JME anim system only supports Linear interpolation (will be possible with monkanim though)
                 // TODO rework this once monkanim is core,
@@ -844,18 +1155,30 @@ public class GltfLoader implements AssetLoader {
             if (targetPath.equals("translation")) {
                 trackData.timeArrays.add(new TrackData.TimeData(times, TrackData.Type.Translation));
                 Vector3f[] translations = readAccessorData(dataIndex, vector3fArrayPopulator);
+                if (cubicSpline) {
+                    translations = getCubicSplineValues(translations);
+                }
                 trackData.translations = translations;
             } else if (targetPath.equals("scale")) {
                 trackData.timeArrays.add(new TrackData.TimeData(times, TrackData.Type.Scale));
                 Vector3f[] scales = readAccessorData(dataIndex, vector3fArrayPopulator);
+                if (cubicSpline) {
+                    scales = getCubicSplineValues(scales);
+                }
                 trackData.scales = scales;
             } else if (targetPath.equals("rotation")) {
                 trackData.timeArrays.add(new TrackData.TimeData(times, TrackData.Type.Rotation));
                 Quaternion[] rotations = readAccessorData(dataIndex, quaternionArrayPopulator);
+                if (cubicSpline) {
+                    rotations = getCubicSplineValues(rotations);
+                }
                 trackData.rotations = rotations;
             } else {
                 trackData.timeArrays.add(new TrackData.TimeData(times, TrackData.Type.Morph));
                 float[] weights = readAccessorData(dataIndex, floatArrayPopulator);
+                if (cubicSpline) {
+                    weights = getCubicSplineValues(weights, times.length);
+                }
                 trackData.weights = weights;
                 hasMorphTrack = true;
             }
@@ -884,21 +1207,20 @@ public class GltfLoader implements AssetLoader {
                 spatials.add(s);
                 if (trackData.rotations != null || trackData.translations != null
                         || trackData.scales != null) {
-                    TransformTrack track = new TransformTrack(s, trackData.times,
-                            trackData.translations, trackData.rotations, trackData.scales);
+                    TransformTrack track = new TransformTrack(s, trackData.times, trackData.translations,
+                            trackData.rotations, trackData.scales);
                     aTracks.add(track);
                 }
-                if (trackData.weights != null && s instanceof Geometry) {
-                    Geometry g = (Geometry) s;
-                    int nbMorph = g.getMesh().getMorphTargets().length;
-//                    for (int k = 0; k < trackData.weights.length; k++) {
-//                        System.err.print(trackData.weights[k] + ",");
-//                        if(k % nbMorph == 0 && k!=0){
-//                            System.err.println(" ");
-//                        }
-//                    }
-                    MorphTrack track = new MorphTrack(g, trackData.times, trackData.weights, nbMorph);
-                    aTracks.add(track);
+                if (trackData.weights != null) {
+                    if (s instanceof Node) {
+                        s.depthFirstTraversal((Spatial spatial) -> {
+                            if (spatial instanceof Geometry) {
+                                aTracks.add(toMorphTrack(trackData, spatial));
+                            }
+                        });
+                    } else if (s instanceof Geometry) {
+                        aTracks.add(toMorphTrack(trackData, s));
+                    }
                 }
             } else if (node instanceof JointWrapper) {
                 JointWrapper jw = (JointWrapper) node;
@@ -911,33 +1233,32 @@ public class GltfLoader implements AssetLoader {
                     // the track will be skipped.
                     if (skinIndex != jw.skinIndex) {
                         logger.log(Level.WARNING, "Animation " + animationIndex + " (" + name
-                                + ") applies to joints that are not from the same skin: skin "
-                                + skinIndex + ", joint " + jw.joint.getName()
-                                + " from skin " + jw.skinIndex);
+                                + ") applies to joints that are not from the same skin: skin " + skinIndex
+                                + ", joint " + jw.joint.getName() + " from skin " + jw.skinIndex);
                         continue;
                     }
                 }
 
-                TransformTrack track = new TransformTrack(jw.joint, trackData.times,
-                        trackData.translations, trackData.rotations, trackData.scales);
+                TransformTrack track = new TransformTrack(jw.joint, trackData.times, trackData.translations,
+                        trackData.rotations, trackData.scales);
                 aTracks.add(track);
             }
         }
 
-        // Check each bone to see if their local pose is different from their bind pose.
+        // Check each bone to see if its local pose is different from its bind pose.
         // If it is, we ensure that the bone has an animation track,
-        // else JME way of applying anim transforms will apply the bind pose to those bones,
+        // else the JME way of applying anim transforms will apply the bind pose to those bones,
         // instead of the local pose that is supposed to be the default
         if (skinIndex != -1) {
             SkinData skin = fetchFromCache("skins", skinIndex, SkinData.class);
             for (Joint joint : skin.joints) {
                 if (!usedJoints.contains(joint)) {
                     // create a track
-                    float[] times = new float[]{0};
+                    float[] times = new float[] { 0 };
 
-                    Vector3f[] translations = new Vector3f[]{joint.getLocalTranslation()};
-                    Quaternion[] rotations = new Quaternion[]{joint.getLocalRotation()};
-                    Vector3f[] scales = new Vector3f[]{joint.getLocalScale()};
+                    Vector3f[] translations = new Vector3f[] { joint.getLocalTranslation() };
+                    Quaternion[] rotations = new Quaternion[] { joint.getLocalRotation() };
+                    Vector3f[] scales = new Vector3f[] { joint.getLocalScale() };
                     TransformTrack track = new TransformTrack(joint, times, translations, rotations, scales);
                     aTracks.add(track);
                 }
@@ -956,7 +1277,7 @@ public class GltfLoader implements AssetLoader {
         if (!spatials.isEmpty()) {
             if (skinIndex != -1) {
                 // there are some spatial or morph tracks in this bone animation... or the other way around.
-                // Let's add the spatials in the skinnedSpatials.
+                // Let's add the spatials to the skinnedSpatials.
                 SkinData skin = fetchFromCache("skins", skinIndex, SkinData.class);
                 List<Spatial> spat = skinnedSpatials.get(skin);
                 spat.addAll(spatials);
@@ -1020,7 +1341,7 @@ public class GltfLoader implements AssetLoader {
             JsonObject skin = skins.get(index).getAsJsonObject();
 
             // Note that the "skeleton" index is intentionally ignored.
-            // It's not mandatory and exporters tends to mix up how it should be used
+            // It's not mandatory and exporters tend to mix up how it should be used
             // because the specs are not clear.
             // Anyway we have other means to detect both armature structures and root bones.
 
@@ -1038,7 +1359,7 @@ public class GltfLoader implements AssetLoader {
 
             // These inverse bind matrices, once inverted again,
             // will give us the real bind pose of the bones (in model space),
-            // since the skeleton in not guaranteed to be exported in bind pose.
+            // since the skeleton is not guaranteed to be exported in bind pose.
             Integer matricesIndex = getAsInteger(skin, "inverseBindMatrices");
             Matrix4f[] inverseBindMatrices = null;
             if (matricesIndex != null) {
@@ -1100,8 +1421,7 @@ public class GltfLoader implements AssetLoader {
     private void findChildren(int nodeIndex) throws IOException {
         JointWrapper jw = fetchFromCache("nodes", nodeIndex, JointWrapper.class);
         if (jw == null) {
-            logger.log(Level.WARNING,
-                    "No JointWrapper found for nodeIndex={0}.", nodeIndex);
+            logger.log(Level.WARNING, "No JointWrapper found for nodeIndex={0}.", nodeIndex);
             return;
         }
 
@@ -1128,7 +1448,7 @@ public class GltfLoader implements AssetLoader {
                     // removing the spatial from the dummy node,
                     // it will be attached to the attachment node of the bone
                     s.removeFromParent();
-                    jw.attachedSpatial = s;
+                    jw.attachedSpatials.add(s);
                 }
             }
         }
@@ -1145,12 +1465,12 @@ public class GltfLoader implements AssetLoader {
             if (spatials.size() >= 1) {
                 spatial = findCommonAncestor(spatials);
             }
-//            if (spatial != skinData.parent) {
-//                skinData.rootBoneTransformOffset = spatial.getWorldTransform().invert();
-//                if (skinData.parent != null) {
-//                    skinData.rootBoneTransformOffset.combineWithParent(skinData.parent.getWorldTransform());
-//                }
-//            }
+            // if (spatial != skinData.parent) {
+            // skinData.rootBoneTransformOffset = spatial.getWorldTransform().invert();
+            // if (skinData.parent != null) {
+            // skinData.rootBoneTransformOffset.combineWithParent(skinData.parent.getWorldTransform());
+            // }
+            // }
             if (skinData.animComposer != null && skinData.animComposer.getSpatial() == null) {
                 spatial.addControl(skinData.animComposer);
             }
@@ -1162,7 +1482,7 @@ public class GltfLoader implements AssetLoader {
 
         for (int i = 0; i < nodes.size(); i++) {
             JointWrapper bw = fetchFromCache("nodes", i, JointWrapper.class);
-            if (bw == null || bw.attachedSpatial == null) {
+            if (bw == null || bw.attachedSpatials.isEmpty()) {
                 continue;
             }
             String jointName = bw.joint.getName();
@@ -1174,13 +1494,51 @@ public class GltfLoader implements AssetLoader {
                         jointName);
                 rootNode.addControl(skinControl);
             }
-            skinControl.getAttachmentsNode(jointName).attachChild(bw.attachedSpatial);
+            Node attachmentNode = skinControl.getAttachmentsNode(jointName);
+            for (Spatial attachedSpatial : bw.attachedSpatials) {
+                attachmentNode.attachChild(attachedSpatial);
+            }
         }
     }
 
     private String readMeshName(int meshIndex) {
         JsonObject meshData = meshes.get(meshIndex).getAsJsonObject();
         return getAsString(meshData, "name");
+    }
+
+    private MorphTrack toMorphTrack(TrackData data, Spatial spatial) {
+        Geometry g = (Geometry) spatial;
+        int nbMorph = g.getMesh().getMorphTargets().length;
+        return new MorphTrack(g, data.times, data.weights, nbMorph);
+    }
+
+    private <T> T[] getCubicSplineValues(T[] data) {
+        if (data == null) {
+            throw new AssetLoadException("No output data defined for cubic spline animation sampler");
+        }
+        if (data.length % 3 != 0) {
+            throw new AssetLoadException("Cubic spline animation sampler output does not contain tangent/value triplets");
+        }
+        T[] values = Arrays.copyOf(data, data.length / 3);
+        for (int i = 0; i < values.length; i++) {
+            values[i] = data[i * 3 + 1];
+        }
+        return values;
+    }
+
+    private float[] getCubicSplineValues(float[] data, int timesLength) {
+        if (data == null) {
+            throw new AssetLoadException("No output data defined for cubic spline animation sampler");
+        }
+        if (timesLength <= 0 || data.length % timesLength != 0 || (data.length / timesLength) % 3 != 0) {
+            throw new AssetLoadException("Cubic spline animation sampler output does not match input times");
+        }
+        int valuesPerTime = data.length / timesLength / 3;
+        float[] values = new float[timesLength * valuesPerTime];
+        for (int i = 0; i < timesLength; i++) {
+            System.arraycopy(data, (i * 3 + 1) * valuesPerTime, values, i * valuesPerTime, valuesPerTime);
+        }
+        return values;
     }
 
     public <T> T fetchFromCache(String name, int index, Class<T> type) {
@@ -1242,7 +1600,7 @@ public class GltfLoader implements AssetLoader {
         int jointIndex;
         int skinIndex;
         boolean isRoot = false;
-        Spatial attachedSpatial;
+        List<Spatial> attachedSpatials = new ArrayList<>();
         List<Integer> children = new ArrayList<>();
 
         public JointWrapper(Joint joint, int jointIndex, int skinIndex) {
@@ -1263,17 +1621,18 @@ public class GltfLoader implements AssetLoader {
         boolean used = false;
     }
 
-    public static class SkinBuffers {
+    static class SkinBuffers {
         short[] joints;
         float[] weights;
         int componentSize;
 
-        public SkinBuffers(short[] joints, int componentSize) {
+        SkinBuffers(short[] joints, int componentSize) {
             this.joints = joints;
             this.componentSize = componentSize;
         }
 
-        public SkinBuffers() {}
+        SkinBuffers() {
+        }
     }
 
     private interface Populator<T> {
@@ -1292,7 +1651,9 @@ public class GltfLoader implements AssetLoader {
         public VertexBuffer populate(Integer bufferViewIndex, int componentType, String type, int count,
                 int byteOffset, boolean normalized) throws IOException {
             if (bufferType == null) {
-                logger.log(Level.WARNING, "could not assign data to any VertexBuffer type for buffer view {0}", bufferViewIndex);
+                logger.log(Level.WARNING,
+                        "could not assign data to any VertexBuffer type for buffer view {0}",
+                        bufferViewIndex);
                 return null;
             }
 
@@ -1307,13 +1668,15 @@ public class GltfLoader implements AssetLoader {
             }
             int numComponents = getNumberOfComponents(type);
 
-            Buffer buff = VertexBuffer.createBuffer(format, numComponents, count);
             int bufferSize = numComponents * count;
+            Buffer buff;
             if (bufferViewIndex == null) {
+                buff = VertexBuffer.createBuffer(format, numComponents, count);
                 // no referenced buffer, specs says to pad the buffer with zeros.
                 padBuffer(buff, bufferSize);
             } else {
-                readBuffer(bufferViewIndex, byteOffset, count, buff, numComponents, originalFormat);
+                buff = (Buffer) viewBuffer(bufferViewIndex, byteOffset, count, numComponents, originalFormat,
+                        format);
             }
 
             if (bufferType == VertexBuffer.Type.Index) {
@@ -1335,7 +1698,7 @@ public class GltfLoader implements AssetLoader {
             float[] data = new float[dataSize];
 
             if (bufferViewIndex == null) {
-                // no referenced buffer, specs says to pad the data with zeros.
+                // no referenced buffer, specs say to pad the data with zeros.
                 padBuffer(data, dataSize);
             } else {
                 readBuffer(bufferViewIndex, byteOffset, count, data, numComponents,
@@ -1345,29 +1708,29 @@ public class GltfLoader implements AssetLoader {
             return data;
         }
     }
-//
-//    private class FloatGridPopulator implements Populator<float[]> {
-//
-//        @Override
-//        public float[][] populate(Integer bufferViewIndex, int componentType, String type, int count,
-//                int byteOffset, boolean normalized) throws IOException {
-//
-//            int numComponents = getNumberOfComponents(type);
-//            int dataSize = numComponents * count;
-//            float[] data = new float[dataSize];
-//
-//            if (bufferViewIndex == null) {
-//                // no referenced buffer, specs says to pad the data with zeros.
-//                padBuffer(data, dataSize);
-//            } else {
-//                readBuffer(bufferViewIndex, byteOffset, count, data, numComponents,
-//                        getVertexBufferFormat(componentType));
-//            }
-//
-//            return data;
-//        }
-//
-//    }
+    //
+    // private class FloatGridPopulator implements Populator<float[]> {
+    //
+    // @Override
+    // public float[][] populate(Integer bufferViewIndex, int componentType, String type, int count,
+    // int byteOffset, boolean normalized) throws IOException {
+    //
+    // int numComponents = getNumberOfComponents(type);
+    // int dataSize = numComponents * count;
+    // float[] data = new float[dataSize];
+    //
+    // if (bufferViewIndex == null) {
+    // // no referenced buffer, specs say to pad the data with zeros.
+    // padBuffer(data, dataSize);
+    // } else {
+    // readBuffer(bufferViewIndex, byteOffset, count, data, numComponents,
+    // getVertexBufferFormat(componentType));
+    // }
+    //
+    // return data;
+    // }
+    //
+    // }
 
     private class Vector3fArrayPopulator implements Populator<Vector3f[]> {
 
@@ -1379,7 +1742,7 @@ public class GltfLoader implements AssetLoader {
             Vector3f[] data = new Vector3f[count];
 
             if (bufferViewIndex == null) {
-                // no referenced buffer, specs says to pad the data with zeros.
+                // no referenced buffer, specs say to pad the data with zeros.
                 padBuffer(data, dataSize);
             } else {
                 readBuffer(bufferViewIndex, byteOffset, count, data, numComponents,
@@ -1399,7 +1762,7 @@ public class GltfLoader implements AssetLoader {
             Quaternion[] data = new Quaternion[count];
 
             if (bufferViewIndex == null) {
-                // no referenced buffer, specs says to pad the data with zeros.
+                // no referenced buffer, specs say to pad the data with zeros.
                 padBuffer(data, dataSize);
             } else {
                 readBuffer(bufferViewIndex, byteOffset, count, data, numComponents,
@@ -1448,7 +1811,7 @@ public class GltfLoader implements AssetLoader {
             short[] data = new short[dataSize];
 
             if (bufferViewIndex == null) {
-                // no referenced buffer, specs says to pad the data with zeros.
+                // no referenced buffer, specs say to pad the data with zeros.
                 padBuffer(data, dataSize);
             } else {
                 readBuffer(bufferViewIndex, byteOffset, count, data, numComponents, format);
@@ -1456,5 +1819,70 @@ public class GltfLoader implements AssetLoader {
 
             return new SkinBuffers(data, format.getComponentSize());
         }
+    }
+
+    public static void registerExtension(String name, Class<? extends ExtensionLoader> ext) {
+        CustomContentManager.defaultExtensionLoaders.put(name, ext);
+    }
+
+    public static void unregisterExtension(String name) {
+        CustomContentManager.defaultExtensionLoaders.remove(name);
+    }
+
+    /**
+     * Sets the default extras loader used when no loader is specified in the GltfModelKey.
+     * 
+     * @param loader
+     *            the default extras loader.
+     */
+    public static void registerDefaultExtrasLoader(Class<? extends ExtrasLoader> loader) {
+        CustomContentManager.defaultExtraLoaderClass = loader;
+    }
+
+    /**
+     * Unregisters the default extras loader.
+     */
+    public static void unregisterDefaultExtrasLoader() {
+        CustomContentManager.defaultExtraLoaderClass = UserDataLoader.class;
+    }
+
+    /**
+     * Registers a new material factory and places it before all existing factories.<br/>
+     * The ordering of these factories defines their priority. When a new material needs to be created,
+     * the loader searches for the first material factory that accepts the given material data.
+     *
+     * @param materialFactory The {@link GltfMaterialFactory} to register.
+     */
+    public static void registerMaterialFactoryFirst(GltfMaterialFactory materialFactory) {
+        unregisterMaterialFactory(materialFactory.getClass());
+        materialFactoryList.add(0, materialFactory);
+    }
+
+    /**
+     * Registers a new material factory and places it behind all existing factories.<br/>
+     * The ordering of these factories defines their priority. When a new material needs to be created,
+     * the loader searches for the first material factory that accepts the given material data.
+     *
+     * @param materialFactory The {@link GltfMaterialFactory} to register.
+     */
+    public static void registerMaterialFactoryLast(GltfMaterialFactory materialFactory) {
+        unregisterMaterialFactory(materialFactory.getClass());
+        materialFactoryList.add(materialFactory);
+    }
+
+    /**
+     * Unregisters a material factory by its class.
+     *
+     * @param materialFactoryClass The class of the {@link GltfMaterialFactory} to unregister.
+     */
+    public static void unregisterMaterialFactory(Class<? extends GltfMaterialFactory> materialFactoryClass) {
+        materialFactoryList.removeIf(materialFactoryClass::isInstance);
+    }
+
+    /**
+     * Unregisters all material factories.
+     */
+    public static void unregisterAllMaterialFactories() {
+        materialFactoryList.clear();
     }
 }

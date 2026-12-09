@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2021 jMonkeyEngine
+ * Copyright (c) 2009-2025 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -42,6 +42,7 @@ import com.jme3.math.Vector3f;
 import com.jme3.post.SceneProcessor;
 import com.jme3.profile.AppProfiler;
 import com.jme3.renderer.Camera;
+import com.jme3.renderer.Caps;
 import com.jme3.renderer.RenderManager;
 import com.jme3.renderer.Renderer;
 import com.jme3.renderer.ViewPort;
@@ -296,6 +297,7 @@ public class PssmShadowRenderer implements SceneProcessor {
             throw new IllegalArgumentException("compareMode cannot be null");
         }
 
+        compareMode = resolveCompareMode(compareMode);
         if (this.compareMode == compareMode) {
             return;
         }
@@ -319,6 +321,14 @@ public class PssmShadowRenderer implements SceneProcessor {
         }
         postshadowMat.setBoolean("HardwareShadows", compareMode == CompareMode.Hardware);
         applyHWShadows = true;
+    }
+
+    private CompareMode resolveCompareMode(CompareMode requestedMode) {
+        if (requestedMode == CompareMode.Hardware && renderManager != null
+                && !renderManager.getRenderer().getCaps().contains(Caps.TextureShadowCompare)) {
+            return CompareMode.Software;
+        }
+        return requestedMode;
     }
 
     //debug function that create a displayable frustum
@@ -356,6 +366,7 @@ public class PssmShadowRenderer implements SceneProcessor {
     public void initialize(RenderManager rm, ViewPort vp) {
         renderManager = rm;
         viewPort = vp;
+        setCompareMode(compareMode);
         postTechniqueName = "PostShadow";
     }
 
@@ -438,13 +449,9 @@ public class PssmShadowRenderer implements SceneProcessor {
             renderManager.setCamera(shadowCam, false);
 
             if (debugfrustums) {
-//                    frustumFromBound(b.casterBB,ColorRGBA.Blue );
-//                    frustumFromBound(b.receiverBB,ColorRGBA.Green );
-//                    frustumFromBound(b.splitBB,ColorRGBA.Yellow );
-                ((Node) viewPort.getScenes().get(0)).attachChild(createFrustum(points, i));
+                getSceneForDebug().attachChild(createFrustum(points, i));
                 ShadowUtil.updateFrustumPoints2(shadowCam, points);
-                ((Node) viewPort.getScenes().get(0)).attachChild(createFrustum(points, i));
-
+                getSceneForDebug().attachChild(createFrustum(points, i));
             }
 
             r.setFrameBuffer(shadowFB[i]);
@@ -456,7 +463,11 @@ public class PssmShadowRenderer implements SceneProcessor {
             viewPort.getQueue().renderShadowQueue(splitOccluders, renderManager, shadowCam, true);
             renderManager.setLightFilter(tmpLightFilter);
         }
-        debugfrustums = false;
+
+        if (debugfrustums) {
+            debugfrustums = false;
+            getSceneForDebug().updateGeometricState();
+        }
 
         //restore setting for future rendering
         r.setFrameBuffer(viewPort.getOutputFrameBuffer());
@@ -465,6 +476,11 @@ public class PssmShadowRenderer implements SceneProcessor {
         renderManager.setCamera(viewCam, false);
 
     }
+
+    protected Node getSceneForDebug() {
+        return (Node) viewPort.getScenes().get(0);
+    }
+
     boolean debugfrustums = false;
 
     public void displayFrustum() {

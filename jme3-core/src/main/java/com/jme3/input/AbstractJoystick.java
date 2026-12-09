@@ -42,13 +42,13 @@ import java.util.*;
  */
 public abstract class AbstractJoystick implements Joystick {
 
-    final private InputManager inputManager;
-    final private JoyInput joyInput;
-    final private int joyId;
-    final private String name;
+    private final InputManager inputManager;
+    private final JoyInput joyInput;
+    private final int joyId;
+    private final String name;
 
-    final private List<JoystickAxis> axes = new ArrayList<>();
-    final private List<JoystickButton> buttons = new ArrayList<>();
+    private final List<JoystickAxis> axes = new ArrayList<>();
+    private final List<JoystickButton> buttons = new ArrayList<>();
 
     /**
      * Creates a new joystick instance. Only used internally.
@@ -82,14 +82,14 @@ public abstract class AbstractJoystick implements Joystick {
         buttons.add(button);
     }
 
-    /**
-     * Rumbles the joystick for the given amount/magnitude.
-     *
-     * @param amount The amount to rumble. Should be between 0 and 1.
-     */
     @Override
-    public void rumble(float amount) {
-        joyInput.setJoyRumble(joyId, amount);
+    public void rumble(float amountHigh, float amountLow, float duration) {
+        joyInput.setJoyRumble(joyId, amountHigh, amountLow, duration);
+    }
+
+    @Override
+    public void stopRumble() {
+        joyInput.stopJoyRumble(joyId);
     }
 
     /**

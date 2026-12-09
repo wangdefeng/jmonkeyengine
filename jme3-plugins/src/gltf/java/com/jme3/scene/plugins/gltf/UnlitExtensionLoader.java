@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2021 jMonkeyEngine
+ * Copyright (c) 2009-2024 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -31,8 +31,10 @@
  */
 package com.jme3.scene.plugins.gltf;
 
-import com.google.gson.JsonElement;
+import com.jme3.plugins.json.JsonElement;
 import com.jme3.asset.AssetKey;
+
+import java.util.logging.Logger;
 
 /**
  * Material adapter for the Unlit pipeline
@@ -40,10 +42,31 @@ import com.jme3.asset.AssetKey;
  */
 public class UnlitExtensionLoader implements ExtensionLoader {
 
+    public static final String EXTENSION_NAME = "KHR_materials_unlit";
+
+    private static final Logger logger = Logger.getLogger(UnlitExtensionLoader.class.getName());
+
+    @Deprecated
     private final UnlitMaterialAdapter materialAdapter = new UnlitMaterialAdapter();
 
     @Override
     public Object handleExtension(GltfLoader loader, String parentName, JsonElement parent, JsonElement extension, Object input) {
+        if (input instanceof GltfMaterialData) {
+            GltfMaterialData gltfMaterialData = (GltfMaterialData) input;
+            gltfMaterialData.addGltfExtension(EXTENSION_NAME);
+
+        } else if (input instanceof MaterialAdapter) {
+            return handleExtensionForMaterialAdapter(loader, parentName, parent, extension, input);
+
+        } else {
+            logger.warning(EXTENSION_NAME + " extension added on unsupported element");
+        }
+
+        return input;
+    }
+
+    @Deprecated
+    private Object handleExtensionForMaterialAdapter(GltfLoader loader, String parentName, JsonElement parent, JsonElement extension, Object input) {
         MaterialAdapter adapter = materialAdapter;
         AssetKey key = loader.getInfo().getKey();
         //check for a custom adapter for spec/gloss pipeline

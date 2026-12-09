@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2019 jMonkeyEngine
+ * Copyright (c) 2009-2024 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -31,8 +31,15 @@
  */
 package com.jme3.anim;
 
-import org.junit.Assert;
-import org.junit.Test;
+import com.jme3.anim.tween.action.Action;
+import com.jme3.util.clone.Cloner;
+import java.util.Set;
+import java.util.TreeSet;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * @author Remy Van Doosselaer
@@ -43,30 +50,84 @@ public class AnimComposerTest {
     public void testGetAnimClips() {
         AnimComposer composer = new AnimComposer();
 
-        Assert.assertNotNull(composer.getAnimClips());
-        Assert.assertEquals(0, composer.getAnimClips().size());
+        assertNotNull(composer.getAnimClips());
+        assertEquals(0, composer.getAnimClips().size());
     }
 
     @Test
     public void testGetAnimClipsNames() {
         AnimComposer composer = new AnimComposer();
 
-        Assert.assertNotNull(composer.getAnimClipsNames());
-        Assert.assertEquals(0, composer.getAnimClipsNames().size());
+        assertNotNull(composer.getAnimClipsNames());
+        assertEquals(0, composer.getAnimClipsNames().size());
     }
 
-    @Test(expected = UnsupportedOperationException.class)
+    @Test
+    public void testMakeLayer() {
+        AnimComposer composer = new AnimComposer();
+
+        final String layerName = "TestLayer";
+
+        composer.makeLayer(layerName, null);
+
+        final Set<String> layers = new TreeSet<>();
+        layers.add("Default");
+        layers.add(layerName);
+
+        assertNotNull(composer.getLayer(layerName));
+        assertEquals(layers, composer.getLayerNames());
+    }
+
+    @Test
+    public void testMakeAction() {
+        AnimComposer composer = new AnimComposer();
+
+        final String animName = "TestClip";
+
+        final AnimClip anim = new AnimClip(animName);
+        composer.addAnimClip(anim);
+
+        final Action action = composer.makeAction(animName);
+
+        assertNotNull(action);
+    }
+
+    @Test
     public void testGetAnimClipsIsNotModifiable() {
         AnimComposer composer = new AnimComposer();
 
-        composer.getAnimClips().add(new AnimClip("test"));
+        assertThrows(UnsupportedOperationException.class,
+                () -> composer.getAnimClips().add(new AnimClip("test")));
     }
 
-    @Test(expected = UnsupportedOperationException.class)
+    @Test
     public void testGetAnimClipsNamesIsNotModifiable() {
         AnimComposer composer = new AnimComposer();
 
-        composer.getAnimClipsNames().add("test");
+        assertThrows(UnsupportedOperationException.class,
+                () -> composer.getAnimClipsNames().add("test"));
+    }
+
+    @Test
+    public void testHasDefaultLayer() {
+        AnimComposer composer = new AnimComposer();
+
+        AnimLayer defaultLayer = composer.getLayer("Default");
+        assertNotNull(defaultLayer);
+    }
+
+    @Test
+    /**
+     * https://github.com/jMonkeyEngine/jmonkeyengine/issues/2341
+     *
+     */
+    public void testMissingDefaultLayerIssue2341() {
+        AnimComposer composer = new AnimComposer();
+        composer.removeLayer(AnimComposer.DEFAULT_LAYER);
+
+        AnimComposer clone = (AnimComposer) composer.jmeClone();
+        clone.cloneFields(new Cloner(), composer);
+        assertNotNull(clone.getLayer(AnimComposer.DEFAULT_LAYER));
     }
 
 }

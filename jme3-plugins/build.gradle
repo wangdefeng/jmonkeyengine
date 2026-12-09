@@ -11,6 +11,11 @@ sourceSets {
 
 dependencies {
     api project(':jme3-core')
-    api 'com.google.code.gson:gson:2.9.1'
+    implementation "org.jmonkeyengine:drako:1.4.5-jme"
+    implementation project(':jme3-plugins-json')
+    implementation project(':jme3-plugins-json-gson')
+    implementation libs.stb.image
+    implementation libs.imagewebp
+
     testRuntimeOnly project(':jme3-desktop')
 }

@@ -35,6 +35,7 @@ import com.jme3.asset.AssetManager;
 import com.jme3.asset.AssetNotFoundException;
 import com.jme3.material.MaterialList;
 import com.jme3.scene.plugins.ogre.matext.OgreMaterialKey;
+import com.jme3.util.xml.SecureXmlFactory;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -43,7 +44,6 @@ import java.util.Stack;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.xml.parsers.ParserConfigurationException;
-import javax.xml.parsers.SAXParserFactory;
 import org.xml.sax.Attributes;
 import org.xml.sax.InputSource;
 import org.xml.sax.SAXException;
@@ -57,7 +57,10 @@ import org.xml.sax.helpers.DefaultHandler;
  * before reading the top nodes.
  * 
  * @author Kirill Vainer
+ * @deprecated as of jMonkeyEngine 3.10, for removal in a future version.
+ * Consider using glTF.
  */
+@Deprecated
 class SceneMaterialLoader extends DefaultHandler {
     
     private static final Logger logger = Logger.getLogger(SceneMaterialLoader.class.getName());
@@ -126,9 +129,7 @@ class SceneMaterialLoader extends DefaultHandler {
             
             reset();
             
-            SAXParserFactory factory = SAXParserFactory.newInstance();
-            factory.setNamespaceAware(true);  
-            XMLReader xr = factory.newSAXParser().getXMLReader();  
+            XMLReader xr = SecureXmlFactory.createXmlReader();
 
             xr.setContentHandler(this);
             xr.setErrorHandler(this);

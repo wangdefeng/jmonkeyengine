@@ -68,6 +68,7 @@ public interface GL {
     public static final int GL_DST_COLOR = 0x306;
     public static final int GL_DYNAMIC_DRAW = 0x88E8;
     public static final int GL_DYNAMIC_COPY = 0x88EA;
+    public static final int GL_DYNAMIC_READ = 0x88E9;
     public static final int GL_ELEMENT_ARRAY_BUFFER = 0x8893;
     public static final int GL_EQUAL = 0x202;
     public static final int GL_EXTENSIONS = 0x1F03;
@@ -148,10 +149,13 @@ public interface GL {
     public static final int GL_SRC_ALPHA_SATURATE = 0x0308;
     public static final int GL_SRC_COLOR = 0x300;
     public static final int GL_STATIC_DRAW = 0x88E4;
+    public static final int GL_STATIC_READ = 0x88E5;
+    public static final int GL_STATIC_COPY = 0x88E6;
     public static final int GL_STENCIL_BUFFER_BIT = 0x400;
     public static final int GL_STENCIL_TEST = 0xB90;
     public static final int GL_STREAM_DRAW = 0x88E0;
     public static final int GL_STREAM_READ = 0x88E1;
+    public static final int GL_STREAM_COPY = 0x88E2;
     public static final int GL_TEXTURE = 0x1702;
     public static final int GL_TEXTURE0 = 0x84C0;
     public static final int GL_TEXTURE1 = 0x84C1;
@@ -419,6 +423,11 @@ public interface GL {
      * @param usage  the expected usage pattern of the data store.
      */
     public void glBufferData(int target, ByteBuffer data, int usage);
+
+    /**
+     * See {@link #glBufferData(int, ByteBuffer, int)}
+     */
+    public void glBufferData(int target, IntBuffer data, int usage);
 
     /**
      * <p><a target="_blank" href="http://docs.gl/gl4/glBufferSubData">Reference Page</a></p>
@@ -821,6 +830,11 @@ public interface GL {
     public void glGetBufferSubData(int target, long offset, ByteBuffer data);
 
     /**
+     * See {@link #glGetBufferSubData(int, long, ByteBuffer)}
+     */
+    public void glGetBufferSubData(int target, long offset, IntBuffer data);
+
+    /**
      * <p><a target="_blank" href="http://docs.gl/gl4/glGetError">Reference Page</a></p>
      *
      * Returns error information. Each detectable error is assigned a numeric code. When an error is detected, a flag is set and the code is recorded. Further
@@ -875,6 +889,28 @@ public interface GL {
      * @return the contents of the information log
      */
     public String glGetProgramInfoLog(int program, int maxSize);
+
+    /**
+     * Returns whether this GL binding can execute elapsed-time timer queries
+     * and read their full 64-bit results.
+     *
+     * @return true if full GPU timer query support is exposed by the binding
+     */
+    public default boolean supportsGpuTimerQuery() {
+        return true;
+    }
+
+    /**
+     * Reports timer-clock discontinuity since the previous check. GLES bindings
+     * with disjoint-state support override this method. Reading the GLES flag resets
+     * its context-wide state; see {@link com.jme3.renderer.Renderer#isGpuTimingDisjoint()}.
+     * The default implementation returns false for bindings without a disjoint flag.
+     *
+     * @return true if a GPU timer discontinuity occurred since the previous check
+     */
+    default boolean isGpuTimingDisjoint() {
+        return false;
+    }
 
     /**
      * Unsigned version.

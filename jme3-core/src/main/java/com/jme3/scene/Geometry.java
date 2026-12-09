@@ -44,6 +44,7 @@ import com.jme3.math.Matrix4f;
 import com.jme3.renderer.Camera;
 import com.jme3.scene.VertexBuffer.Type;
 import com.jme3.scene.mesh.MorphTarget;
+import com.jme3.scene.threadwarden.SceneGraphThreadWarden;
 import com.jme3.util.TempVars;
 import com.jme3.util.clone.Cloner;
 import com.jme3.util.clone.IdentityCloneFunction;
@@ -136,6 +137,18 @@ public class Geometry extends Spatial {
         this.mesh = mesh;
     }
 
+    /**
+     * Create a geometry node with mesh data and material.
+     *
+     * @param name The name of this geometry
+     * @param mesh The mesh data for this geometry
+     * @param material The material for this geometry
+     */
+    public Geometry(String name, Mesh mesh, Material material) {
+        this(name, mesh);
+        setMaterial(material);
+    }
+
     @Override
     public boolean checkCulling(Camera cam) {
         if (isGrouped()) {
@@ -171,6 +184,7 @@ public class Geometry extends Spatial {
      */
     @Override
     public void setLodLevel(int lod) {
+        assert SceneGraphThreadWarden.assertOnCorrectThread(this);
         if (mesh.getNumLodLevels() == 0) {
             throw new IllegalStateException("LOD levels are not set on this mesh");
         }
@@ -227,6 +241,7 @@ public class Geometry extends Spatial {
      * @throws IllegalArgumentException If mesh is null
      */
     public void setMesh(Mesh mesh) {
+        assert SceneGraphThreadWarden.assertOnCorrectThread(this);
         if (mesh == null) {
             throw new IllegalArgumentException();
         }
@@ -257,6 +272,7 @@ public class Geometry extends Spatial {
      */
     @Override
     public void setMaterial(Material material) {
+        assert SceneGraphThreadWarden.assertOnCorrectThread(this);
         this.material = material;
         nbSimultaneousGPUMorph = -1;
         if (isGrouped()) {
@@ -290,6 +306,14 @@ public class Geometry extends Spatial {
     public void updateModelBound() {
         mesh.updateBound();
         setBoundRefresh();
+    }
+
+    @Override
+    protected void setBoundRefresh() {
+        super.setBoundRefresh();
+        if (isGrouped()) {
+            groupNode.onBoundChange(this);
+        }
     }
 
     /**
@@ -571,6 +595,7 @@ public class Geometry extends Spatial {
         }
 
         this.cachedWorldMat = cloner.clone(cachedWorldMat);
+        this.morphState = cloner.clone(morphState);
 
         // See if we are doing a shallow clone or a deep mesh clone
         boolean shallowClone = (cloner.getCloneFunction(Mesh.class) instanceof IdentityCloneFunction);
@@ -613,7 +638,7 @@ public class Geometry extends Spatial {
     public void setMorphState(String morphTarget, float state) {
         int index = mesh.getMorphIndex(morphTarget);
         if (index >= 0) {
-            morphState[index] = state;
+            getMorphState()[index] = state;
             this.dirtyMorph = true;
         }
     }
@@ -661,7 +686,7 @@ public class Geometry extends Spatial {
         if (index < 0) {
             return -1;
         } else {
-            return morphState[index];
+            return getMorphState()[index];
         }
     }
 

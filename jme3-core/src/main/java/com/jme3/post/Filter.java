@@ -108,7 +108,7 @@ public abstract class Filter implements Savable {
         public void init(Renderer renderer, int width, int height, Format textureFormat, Format depthBufferFormat, int numSamples, boolean renderDepth) {
             Collection<Caps> caps = renderer.getCaps();
             if (numSamples > 1 && caps.contains(Caps.FrameBufferMultisample) && caps.contains(Caps.OpenGL31)) {
-                renderFrameBuffer = new FrameBuffer(width, height, numSamples);                
+                renderFrameBuffer = new FrameBuffer(width, height, numSamples);
                 renderedTexture = new Texture2D(width, height, numSamples, textureFormat);
                 renderFrameBuffer.setDepthTarget(FrameBufferTarget.newTarget(depthBufferFormat));
                 if (renderDepth) {
@@ -126,7 +126,7 @@ public abstract class Filter implements Savable {
             }
 
             renderFrameBuffer.addColorTarget(FrameBufferTarget.newTarget(renderedTexture));
-
+            renderFrameBuffer.setName(getClass().getSimpleName());      
 
         }
 
@@ -203,11 +203,18 @@ public abstract class Filter implements Savable {
         }
 
         public void cleanup(Renderer r) {
-            renderFrameBuffer.dispose();
-            renderedTexture.getImage().dispose();
-            if(depthTexture!=null){
+            if (renderFrameBuffer != null) {
+                renderFrameBuffer.dispose();
+                renderFrameBuffer = null;
+            }
+            if (renderedTexture != null && renderedTexture.getImage() != null) {
+                renderedTexture.getImage().dispose();
+                renderedTexture = null;
+            }
+            if (depthTexture != null && depthTexture.getImage() != null) {
                 depthTexture.getImage().dispose();
-            }  
+                depthTexture = null;
+            }
         }
 
         @Override

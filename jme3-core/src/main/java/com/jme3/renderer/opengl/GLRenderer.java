@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2021 jMonkeyEngine
+ * Copyright (c) 2009-2026 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -37,7 +37,6 @@ import com.jme3.material.RenderState.BlendMode;
 import com.jme3.material.RenderState.StencilOperation;
 import com.jme3.material.RenderState.TestFunction;
 import com.jme3.math.*;
-import com.jme3.opencl.OpenCLObjectManager;
 import com.jme3.renderer.*;
 import com.jme3.scene.Mesh;
 import com.jme3.scene.Mesh.Mode;
@@ -50,6 +49,10 @@ import com.jme3.shader.Shader.ShaderSource;
 import com.jme3.shader.Shader.ShaderType;
 import com.jme3.system.JmeSystem;
 import com.jme3.system.Platform;
+import com.jme3.shader.ShaderBufferBlock.BufferType;
+import com.jme3.shader.bufferobject.BufferObject;
+import com.jme3.shader.bufferobject.BufferRegion;
+import com.jme3.shader.bufferobject.DirtyRegionsIterator;
 import com.jme3.texture.FrameBuffer;
 import com.jme3.texture.FrameBuffer.RenderBuffer;
 import com.jme3.texture.Image;
@@ -57,11 +60,17 @@ import com.jme3.texture.Texture;
 import com.jme3.texture.Texture2D;
 import com.jme3.texture.Texture.ShadowCompareMode;
 import com.jme3.texture.Texture.WrapAxis;
+import com.jme3.texture.TextureImage;
+import com.jme3.texture.image.ColorSpace;
 import com.jme3.texture.image.LastTextureState;
+import com.jme3.util.ByteBufferUtils;
 import com.jme3.util.BufferUtils;
+import com.jme3.util.IntMap;
 import com.jme3.util.ListMap;
 import com.jme3.util.MipMapGenerator;
+import com.jme3.util.NativeObject;
 import com.jme3.util.NativeObjectManager;
+
 import jme3tools.shader.ShaderDebug;
 
 import java.lang.ref.WeakReference;
@@ -88,17 +97,105 @@ public final class GLRenderer implements Renderer {
     private final IntBuffer intBuf1 = BufferUtils.createIntBuffer(1);
     private final IntBuffer intBuf16 = BufferUtils.createIntBuffer(16);
     private final RenderContext context = new RenderContext();
+    private final boolean[] vertexAttribDivisorsInvalid = new boolean[context.boundAttribs.length];
     private final NativeObjectManager objManager = new NativeObjectManager();
     private final EnumSet<Caps> caps = EnumSet.noneOf(Caps.class);
     private final EnumMap<Limits, Integer> limits = new EnumMap<>(Limits.class);
 
     private FrameBuffer mainFbOverride = null;
     private int defaultFBO = 0;
+
+    /** Native storage state, allocated once per owned renderbuffer. */
+    private static final class RenderBufferState {
+        final RenderBuffer target;
+        int internalFormat;
+
+        RenderBufferState(RenderBuffer target) {
+            this.target = target;
+        }
+    }
+
+    /** Snapshot of the image actually attached, independent of Texture.setImage(). */
+    private static final class ColorAttachmentState {
+        Texture texture;
+        Image image;
+        int imageId;
+    }
+
+    /** Native attachment state, without a reference to the owning FrameBuffer. */
+    private static final class FrameBufferState {
+        // Bits 0..15 are color slots; 16 and 17 are depth and depth-stencil.
+        int attachmentSlots;
+        final ArrayList<RenderBufferState> renderBuffers = new ArrayList<>();
+        final ColorAttachmentState[] colorTextures = new ColorAttachmentState[16];
+        int colorTextureSlots;
+        int depthTextureId = NativeObject.INVALID_ID;
+        // Native image deletion can invalidate an otherwise unchanged Java FBO.
+        boolean attachmentsDirty;
+
+        void setTextureAttachment(int slot, Texture texture) {
+            if (slot < 0) {
+                depthTextureId = texture == null ? NativeObject.INVALID_ID : texture.getImage().getId();
+                return;
+            }
+            ColorAttachmentState attachment = colorTextures[slot];
+            if (texture == null) {
+                colorTextureSlots &= ~(1 << slot);
+                if (attachment != null) {
+                    attachment.texture = null;
+                    attachment.image = null;
+                    attachment.imageId = NativeObject.INVALID_ID;
+                }
+            } else {
+                if (attachment == null) {
+                    attachment = new ColorAttachmentState();
+                    colorTextures[slot] = attachment;
+                }
+                attachment.texture = texture;
+                attachment.image = texture.getImage();
+                attachment.imageId = attachment.image.getId();
+                colorTextureSlots |= 1 << slot;
+            }
+        }
+
+        void invalidateImage(int imageId) {
+            int slots = colorTextureSlots;
+            while (slots != 0) {
+                int slot = Integer.numberOfTrailingZeros(slots);
+                slots &= slots - 1;
+                if (colorTextures[slot].imageId == imageId) {
+                    setTextureAttachment(slot, null);
+                    attachmentsDirty = true;
+                }
+            }
+            if (depthTextureId == imageId) {
+                depthTextureId = NativeObject.INVALID_ID;
+                attachmentsDirty = true;
+            }
+        }
+
+        RenderBufferState getRenderBuffer(RenderBuffer target) {
+            for (int i = 0; i < renderBuffers.size(); i++) {
+                RenderBufferState buffer = renderBuffers.get(i);
+                if (buffer.target == target) {
+                    return buffer;
+                }
+            }
+            RenderBufferState buffer = new RenderBufferState(target);
+            renderBuffers.add(buffer);
+            return buffer;
+        }
+    }
+
+    // Destructible framebuffer clones contain only an ID. Keep their resources
+    // here so allocations and target changes after registration are also tracked.
+    private final IntMap<FrameBufferState> frameBufferStates = new IntMap<>();
     private final Statistics statistics = new Statistics();
     private int vpX, vpY, vpW, vpH;
     private int clipX, clipY, clipW, clipH;
     private int defaultAnisotropicFilter = 1;
     private boolean linearizeSrgbImages;
+    private boolean mainFrameBufferSrgb;
     private HashSet<String> extensions;
     private boolean generateMipmapsForFramebuffers = true;
 
@@ -130,6 +227,7 @@ public final class GLRenderer implements Renderer {
     public void setGenerateMipmapsForFrameBuffer(boolean v) {
         generateMipmapsForFramebuffers = v;
     }
+
 
     public void setDebugEnabled(boolean v) {
         debug = v;
@@ -178,7 +276,15 @@ public final class GLRenderer implements Renderer {
             gl3.glGetInteger(GL3.GL_NUM_EXTENSIONS, intBuf16);
             int extensionCount = intBuf16.get(0);
             for (int i = 0; i < extensionCount; i++) {
-                String extension = gl3.glGetString(GL.GL_EXTENSIONS, i);
+                String extension = gl3.glGetString(GL3.GL_EXTENSIONS, i);
+                extensionSet.add(extension);
+            }
+        } else if (caps.contains(Caps.OpenGLES30)) {
+            GLES_30 gles = (GLES_30) gl;
+            gles.glGetInteger(GLES_30.GL_NUM_EXTENSIONS, intBuf16);
+            int extensionCount = intBuf16.get(0);
+            for (int i = 0; i < extensionCount; i++) {
+                String extension = gles.glGetString(GLES_30.GL_EXTENSIONS, i);
                 extensionSet.add(extension);
             }
         } else {
@@ -187,7 +293,12 @@ public final class GLRenderer implements Renderer {
         return extensionSet;
     }
 
+    public static boolean isWebGL(String version) {
+        return version.contains("WebGL");
+    }
+
     public static int extractVersion(String version) {
+        if (version.startsWith("WebGL 2.0")) return 300;
         Matcher m = GLVERSION_PATTERN.matcher(version);
         if (m.matches()) {
             int major = Integer.parseInt(m.group(1));
@@ -204,11 +315,32 @@ public final class GLRenderer implements Renderer {
     }
 
     private boolean hasExtension(String extensionName) {
-        return extensions.contains(extensionName);
+        if (extensions.contains(extensionName)) {
+            return true;
+        }
+
+        if (extensionName.startsWith("GL_")) {
+            return extensions.contains(extensionName.substring(3));
+        } else {
+            return extensions.contains("GL_" + extensionName);
+        }
+    }
+
+    private boolean hasAnyExtension(String... extensionNames) {
+        for (String extensionName : extensionNames) {
+            if (hasExtension(extensionName)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void loadCapabilitiesES() {
-        int oglVer = extractVersion(gl.glGetString(GL.GL_VERSION));
+        String version = gl.glGetString(GL.GL_VERSION);
+        int oglVer = extractVersion(version);
+        if (isWebGL(version)) {
+            caps.add(Caps.WebGL);       
+        }
         caps.add(Caps.GLSL100);
         caps.add(Caps.OpenGLES20);
 
@@ -249,10 +381,10 @@ public final class GLRenderer implements Renderer {
             }
             if (oglVer >= 320) {
                 caps.add(Caps.OpenGL32);
+                caps.add(Caps.GeometryShader);
             }
             if (oglVer >= 330) {
                 caps.add(Caps.OpenGL33);
-                caps.add(Caps.GeometryShader);
             }
             if (oglVer >= 400) {
                 caps.add(Caps.OpenGL40);
@@ -352,111 +484,179 @@ public final class GLRenderer implements Renderer {
         limits.put(Limits.TextureSize, getInteger(GL.GL_MAX_TEXTURE_SIZE));
         limits.put(Limits.CubemapSize, getInteger(GL.GL_MAX_CUBE_MAP_TEXTURE_SIZE));
 
-        if (hasExtension("GL_ARB_draw_instanced") &&
-                hasExtension("GL_ARB_instanced_arrays")) {
+        if ((hasExtension("GL_ARB_draw_instanced") &&
+                hasExtension("GL_ARB_instanced_arrays"))
+                || caps.contains(Caps.OpenGL33)
+                || caps.contains(Caps.OpenGLES30)
+                || caps.contains(Caps.WebGL)) {
             // TODO: If there were a way to call the EXT extension for GLES2, should check also (hasExtension("GL_EXT_draw_instanced") && hasExtension("GL_EXT_instanced_arrays"))
             caps.add(Caps.MeshInstancing);
         }
 
-        if (hasExtension("GL_OES_element_index_uint") || gl2 != null) {
+        if (hasExtension("GL_OES_element_index_uint") || gl2 != null
+                || caps.contains(Caps.OpenGLES30) || caps.contains(Caps.WebGL)) {
             caps.add(Caps.IntegerIndexBuffer);
         }
 
-        if (hasExtension("GL_ARB_texture_buffer_object")) {
+        if (hasAnyExtension("GL_OES_texture_buffer", "GL_EXT_texture_buffer") 
+            || caps.contains(Caps.OpenGL31)
+            || caps.contains(Caps.OpenGLES32)
+        ) {
             caps.add(Caps.TextureBuffer);
         }
 
         // == texture format extensions ==
 
-        boolean hasFloatTexture;
-
-        hasFloatTexture = hasExtension("GL_OES_texture_half_float") &&
-                hasExtension("GL_OES_texture_float");
-
-        if (!hasFloatTexture) {
-            hasFloatTexture = hasExtension("GL_ARB_texture_float") &&
-                    hasExtension("GL_ARB_half_float_pixel");
-
-            if (!hasFloatTexture) {
-                hasFloatTexture = caps.contains(Caps.OpenGL30);
-            }
-        }
+        boolean coreFloatTextures = caps.contains(Caps.OpenGL30)
+                || caps.contains(Caps.OpenGLES30)
+                || caps.contains(Caps.WebGL);
+        boolean arbFloatTextures = hasExtension("GL_ARB_texture_float");
+        boolean hasFloatTexture = coreFloatTextures || arbFloatTextures || hasExtension("GL_OES_texture_float");
+        boolean hasHalfFloatTexture = coreFloatTextures || hasExtension("GL_OES_texture_half_float")
+                || (arbFloatTextures && hasExtension("GL_ARB_half_float_pixel"));
 
         if (hasFloatTexture) {
             caps.add(Caps.FloatTexture);
         }
 
-        // integer texture format extensions
-        if(hasExtension("GL_EXT_texture_integer") || caps.contains(Caps.OpenGL30))
-            caps.add(Caps.IntegerTexture);
+        if (hasHalfFloatTexture) {
+            caps.add(Caps.HalfFloatTexture);
+        }
 
-        if (hasExtension("GL_OES_depth_texture") || gl2 != null) {
+        if (hasFloatTexture && (caps.contains(Caps.OpenGL30) || hasExtension("GL_OES_texture_float_linear"))) {
+            caps.add(Caps.FloatTextureFilter);
+        }
+
+        if (hasHalfFloatTexture && (caps.contains(Caps.OpenGL30)
+                || caps.contains(Caps.OpenGLES30)
+                || hasExtension("GL_OES_texture_half_float_linear"))) {
+            caps.add(Caps.HalfFloatTextureFilter);
+        }
+
+        // integer texture format extensions
+        if (hasExtension("GL_EXT_texture_integer") || caps.contains(Caps.OpenGL30)
+                || caps.contains(Caps.OpenGLES30) || caps.contains(Caps.WebGL)) {
+            caps.add(Caps.IntegerTexture);
+        }
+
+        if (hasExtension("GL_OES_depth_texture") || hasExtension("WEBGL_depth_texture") || gl2 != null
+                || caps.contains(Caps.OpenGLES30) || caps.contains(Caps.WebGL)) {
             caps.add(Caps.DepthTexture);
         }
 
-        if (hasExtension("GL_OES_depth24")) {
+        if (gl2 != null || caps.contains(Caps.OpenGLES30)) {
+            caps.add(Caps.TextureShadowCompare);
+        }
+
+        if (caps.contains(Caps.OpenGL20) || caps.contains(Caps.OpenGLES30) || caps.contains(Caps.WebGL)
+                || hasExtension("GL_OES_depth24")) {
             caps.add(Caps.Depth24);
         }
 
-        if (hasExtension("GL_OES_rgb8_rgba8") ||
+        if (caps.contains(Caps.OpenGL20) || hasExtension("GL_OES_depth32")) {
+            caps.add(Caps.Depth32);
+        }
+
+        if (caps.contains(Caps.OpenGL20) || caps.contains(Caps.OpenGLES30) || caps.contains(Caps.WebGL) ||
+                hasExtension("GL_OES_rgb8_rgba8") ||
                 hasExtension("GL_ARM_rgba8") ||
                 hasExtension("GL_EXT_texture_format_BGRA8888")) {
             caps.add(Caps.Rgba8);
         }
 
-        if (caps.contains(Caps.OpenGL30) || caps.contains(Caps.OpenGLES30) || hasExtension("GL_OES_packed_depth_stencil")) {
+        if (caps.contains(Caps.OpenGL30) || caps.contains(Caps.OpenGLES30) || caps.contains(Caps.WebGL)
+                || hasAnyExtension("GL_OES_packed_depth_stencil", "GL_EXT_packed_depth_stencil")) {
             caps.add(Caps.PackedDepthStencilBuffer);
         }
 
-        if (hasExtension("GL_ARB_color_buffer_float") &&
-                hasExtension("GL_ARB_half_float_pixel")) {
-            // XXX: Require both 16- and 32-bit float support for FloatColorBuffer.
+        boolean hasDesktopFloatColorBuffer = (hasExtension("GL_ARB_color_buffer_float")
+                && hasExtension("GL_ARB_texture_float")
+                && hasExtension("GL_ARB_half_float_pixel"))
+                || caps.contains(Caps.OpenGL30);
+        boolean hasExtFloatColorBuffer = hasExtension("GL_EXT_color_buffer_float");
+        boolean hasExtHalfFloatColorBuffer = hasExtension("GL_EXT_color_buffer_half_float");
+
+        if (hasDesktopFloatColorBuffer || hasExtFloatColorBuffer) {
             caps.add(Caps.FloatColorBuffer);
+            caps.add(Caps.FloatColorBufferR);
+            caps.add(Caps.FloatColorBufferRG);
+            caps.add(Caps.FloatColorBufferRGBA);
+            caps.add(Caps.HalfFloatColorBufferR);
+            caps.add(Caps.HalfFloatColorBufferRG);
+            caps.add(Caps.HalfFloatColorBufferRGBA);
+        } else if (hasExtHalfFloatColorBuffer && hasHalfFloatTexture) {
+            caps.add(Caps.HalfFloatColorBufferRGBA);
         }
 
-        if (caps.contains(Caps.OpenGLES30) || hasExtension("GL_ARB_depth_buffer_float")) {
+        if (hasDesktopFloatColorBuffer) {
+            caps.add(Caps.FloatColorBufferRGB);
+            caps.add(Caps.HalfFloatColorBufferRGB);
+        }
+
+        if (caps.contains(Caps.OpenGL30) || caps.contains(Caps.OpenGLES30) || caps.contains(Caps.WebGL)
+                || hasExtension("GL_ARB_depth_buffer_float")) {
             caps.add(Caps.FloatDepthBuffer);
         }
 
-        if ((hasExtension("GL_EXT_packed_float") && hasFloatTexture) ||
-                caps.contains(Caps.OpenGL30)) {
-            // Either OpenGL3 is available or both packed_float & half_float_pixel.
-            caps.add(Caps.PackedFloatColorBuffer);
+        if ((hasExtension("GL_EXT_packed_float") && hasFloatTexture)
+                || caps.contains(Caps.OpenGL30)
+                || caps.contains(Caps.OpenGLES30)
+                || caps.contains(Caps.WebGL)) {
             caps.add(Caps.PackedFloatTexture);
         }
 
-        if (hasExtension("GL_EXT_texture_shared_exponent") || caps.contains(Caps.OpenGL30)) {
+        if ((hasExtension("GL_EXT_packed_float") && hasDesktopFloatColorBuffer)
+                || caps.contains(Caps.OpenGL30) || hasExtFloatColorBuffer) {
+            caps.add(Caps.PackedFloatColorBuffer);
+        }
+
+        if (hasExtension("GL_EXT_texture_shared_exponent") || caps.contains(Caps.OpenGL30)
+                || caps.contains(Caps.OpenGLES30) || caps.contains(Caps.WebGL)) {
             caps.add(Caps.SharedExponentTexture);
         }
 
-        if (hasExtension("GL_EXT_texture_compression_s3tc")) {
+        if (hasAnyExtension("GL_EXT_texture_compression_s3tc",
+                "WEBGL_compressed_texture_s3tc",
+                "WEBKIT_WEBGL_compressed_texture_s3tc",
+                "MOZ_WEBGL_compressed_texture_s3tc")) {
             caps.add(Caps.TextureCompressionS3TC);
         }
 
-        if (hasExtension("GL_ARB_texture_compression_bptc")) {
+        if (hasAnyExtension("GL_ARB_texture_compression_bptc",
+                "EXT_texture_compression_bptc")
+                || caps.contains(Caps.OpenGL42)) {
             caps.add(Caps.TextureCompressionBPTC);
         }
 
-        if (hasExtension("GL_EXT_texture_compression_rgtc")) {
+        if (hasExtension("GL_EXT_texture_compression_rgtc") || caps.contains(Caps.OpenGL30)) {
             caps.add(Caps.TextureCompressionRGTC);
         }
 
-        if (hasExtension("GL_ARB_ES3_compatibility")) {
+        if (hasExtension("GL_ARB_ES3_compatibility")
+                || caps.contains(Caps.OpenGL43)
+                || caps.contains(Caps.OpenGLES30)
+                || caps.contains(Caps.WebGL)
+                || hasExtension("WEBGL_compressed_texture_etc")) {
             caps.add(Caps.TextureCompressionETC2);
             caps.add(Caps.TextureCompressionETC1);
-        } else if (hasExtension("GL_OES_compressed_ETC1_RGB8_texture")) {
+        } else if (hasAnyExtension("GL_OES_compressed_ETC1_RGB8_texture",
+                "WEBGL_compressed_texture_etc1")) {
             caps.add(Caps.TextureCompressionETC1);
         }
 
         // == end texture format extensions ==
 
-        if (hasExtension("GL_ARB_vertex_array_object") || caps.contains(Caps.OpenGL30)) {
+        if (hasExtension("GL_ARB_vertex_array_object")
+                || caps.contains(Caps.OpenGL30)
+                || caps.contains(Caps.OpenGLES30)
+                || caps.contains(Caps.WebGL)) {
             caps.add(Caps.VertexBufferArray);
         }
 
         if (hasExtension("GL_ARB_texture_non_power_of_two") ||
                 hasExtension("GL_OES_texture_npot") ||
-                caps.contains(Caps.OpenGL30)) {
+                caps.contains(Caps.OpenGL20) || caps.contains(Caps.OpenGLES30)
+                || caps.contains(Caps.WebGL)) {
             caps.add(Caps.NonPowerOfTwoTextures);
         } else {
             logger.log(Level.WARNING, "Your graphics card does not "
@@ -469,13 +669,19 @@ public final class GLRenderer implements Renderer {
             caps.add(Caps.PartialNonPowerOfTwoTextures);
         }
 
-        if (hasExtension("GL_EXT_texture_array") || caps.contains(Caps.OpenGL30) ||  caps.contains(Caps.OpenGLES30)) {
+        if (hasExtension("GL_EXT_texture_array") || caps.contains(Caps.OpenGL30)
+                || caps.contains(Caps.OpenGLES30) || caps.contains(Caps.WebGL)) {
             caps.add(Caps.TextureArray);
         }
 
         if (hasExtension("GL_EXT_texture_filter_anisotropic")) {
             caps.add(Caps.TextureFilterAnisotropic);
-            limits.put(Limits.TextureAnisotropy, getInteger(GLExt.GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT));
+            floatBuf16.clear();
+            gl.glGetFloat(GLExt.GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, floatBuf16);
+            limits.put(Limits.TextureAnisotropy,
+                    Math.max(1, Math.round(floatBuf16.get(0))));
+        } else {
+            limits.put(Limits.TextureAnisotropy, 1);
         }
 
         if (hasExtension("GL_EXT_framebuffer_object")
@@ -486,16 +692,22 @@ public final class GLRenderer implements Renderer {
             limits.put(Limits.RenderBufferSize, getInteger(GLFbo.GL_MAX_RENDERBUFFER_SIZE_EXT));
             limits.put(Limits.FrameBufferAttachments, getInteger(GLFbo.GL_MAX_COLOR_ATTACHMENTS_EXT));
 
-            if (hasExtension("GL_EXT_framebuffer_blit") || caps.contains(Caps.OpenGL30)  || caps.contains(Caps.OpenGLES30)) {
+            if (hasExtension("GL_EXT_framebuffer_blit") || caps.contains(Caps.OpenGL30)
+                    || caps.contains(Caps.OpenGLES30) || caps.contains(Caps.WebGL)) {
                 caps.add(Caps.FrameBufferBlit);
             }
 
-            if (hasExtension("GL_EXT_framebuffer_multisample") || caps.contains(Caps.OpenGLES30)) {
+            if (hasExtension("GL_EXT_framebuffer_multisample") || caps.contains(Caps.OpenGL30)
+                    || caps.contains(Caps.OpenGLES30) || caps.contains(Caps.WebGL)) {
                 caps.add(Caps.FrameBufferMultisample);
                 limits.put(Limits.FrameBufferSamples, getInteger(GLExt.GL_MAX_SAMPLES_EXT));
             }
 
-            if (hasExtension("GL_ARB_texture_multisample") || caps.contains(Caps.OpenGLES31)) { // GLES31 does not fully support it
+
+            // Current GLES backends do not implement multisample texture allocation,
+            // even when the context reports OpenGL ES 3.1 or later.
+            if (!caps.contains(Caps.OpenGLES20)
+                    && (hasExtension("GL_ARB_texture_multisample") || caps.contains(Caps.OpenGL32))) {
                 caps.add(Caps.TextureMultisample);
                 limits.put(Limits.ColorTextureSamples, getInteger(GLExt.GL_MAX_COLOR_TEXTURE_SAMPLES));
                 limits.put(Limits.DepthTextureSamples, getInteger(GLExt.GL_MAX_DEPTH_TEXTURE_SAMPLES));
@@ -505,7 +717,12 @@ public final class GLRenderer implements Renderer {
                 }
             }
 
-            if (hasExtension("GL_ARB_draw_buffers") || caps.contains(Caps.OpenGL30) || caps.contains(Caps.OpenGLES30)) {
+            if (hasExtension("GL_ARB_draw_buffers")
+                    || hasExtension("WEBGL_draw_buffers")
+                    || caps.contains(Caps.OpenGL20)
+                    || caps.contains(Caps.OpenGL30)
+                    || caps.contains(Caps.OpenGLES30)
+                    || caps.contains(Caps.WebGL)) {
                 limits.put(Limits.FrameBufferMrtAttachments, getInteger(GLExt.GL_MAX_DRAW_BUFFERS_ARB));
                 if (limits.get(Limits.FrameBufferMrtAttachments) > 1) {
                     caps.add(Caps.FrameBufferMRT);
@@ -515,7 +732,7 @@ public final class GLRenderer implements Renderer {
             }
         }
 
-        if (hasExtension("GL_ARB_multisample") /*|| caps.contains(Caps.OpenGLES20)*/) {
+        if (hasExtension("GL_ARB_multisample") || caps.contains(Caps.OpenGL20) /*|| caps.contains(Caps.OpenGLES20)*/) {
             boolean available = getInteger(GLExt.GL_SAMPLE_BUFFERS_ARB) != 0;
             int samples = getInteger(GLExt.GL_SAMPLES_ARB);
             logger.log(Level.FINER, "Samples: {0}", samples);
@@ -529,9 +746,16 @@ public final class GLRenderer implements Renderer {
         }
 
         // Supports sRGB pipeline.
-        if ( (hasExtension("GL_ARB_framebuffer_sRGB") && hasExtension("GL_EXT_texture_sRGB"))
-                || caps.contains(Caps.OpenGL30)) {
+        if ((hasExtension("GL_ARB_framebuffer_sRGB") && hasExtension("GL_EXT_texture_sRGB"))
+                || hasExtension("GL_EXT_sRGB")
+                || caps.contains(Caps.OpenGL30) || caps.contains(Caps.OpenGLES30)
+                || caps.contains(Caps.WebGL)) {
             caps.add(Caps.Srgb);
+        }
+        if (hasExtension("GL_ARB_framebuffer_sRGB")
+                || caps.contains(Caps.OpenGL30)
+                || hasExtension("GL_EXT_sRGB_write_control")) {
+            caps.add(Caps.SrgbWriteControl);
         }
 
         // Supports seamless cubemap
@@ -539,15 +763,25 @@ public final class GLRenderer implements Renderer {
             caps.add(Caps.SeamlessCubemap);
         }
 
-        if (caps.contains(Caps.OpenGL32) && !hasExtension("GL_ARB_compatibility")) {
-            caps.add(Caps.CoreProfile);
+        if ((caps.contains(Caps.OpenGLES30) || caps.contains(Caps.WebGL)
+                || caps.contains(Caps.OpenGL32)) && !hasExtension("GL_ARB_compatibility")) {
+            if (JmeSystem.getPlatform().getOs() != Platform.Os.iOS) { // some features are not supported on iOS
+                caps.add(Caps.CoreProfile);
+            }
         }
 
-        if (hasExtension("GL_ARB_get_program_binary")) {
+        if (hasExtension("GL_ARB_get_program_binary") || caps.contains(Caps.OpenGL41)) {
             int binaryFormats = getInteger(GLExt.GL_NUM_PROGRAM_BINARY_FORMATS);
             if (binaryFormats > 0) {
                 caps.add(Caps.BinaryShader);
             }
+        }
+
+        if (gl.supportsGpuTimerQuery()
+                && (caps.contains(Caps.OpenGL33)
+                || hasExtension("GL_ARB_timer_query")
+                || (caps.contains(Caps.OpenGLES20) && hasExtension("GL_EXT_disjoint_timer_query")))) {
+            caps.add(Caps.GpuTimerQuery);
         }
 
         if (hasExtension("GL_OES_geometry_shader") || hasExtension("GL_EXT_geometry_shader")) {
@@ -558,7 +792,8 @@ public final class GLRenderer implements Renderer {
             caps.add(Caps.TesselationShader);
         }
 
-        if (hasExtension("GL_ARB_shader_storage_buffer_object")) {
+        if (hasExtension("GL_ARB_shader_storage_buffer_object") || caps.contains(Caps.OpenGL43)
+                || caps.contains(Caps.OpenGLES31)) {
             caps.add(Caps.ShaderStorageBufferObject);
             limits.put(Limits.ShaderStorageBufferObjectMaxBlockSize,
                     getInteger(GL4.GL_MAX_SHADER_STORAGE_BLOCK_SIZE));
@@ -582,7 +817,9 @@ public final class GLRenderer implements Renderer {
                     getInteger(GL4.GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS));
         }
 
-        if (hasExtension("GL_ARB_uniform_buffer_object")) {
+        if (hasExtension("GL_ARB_uniform_buffer_object") || caps.contains(Caps.OpenGL31)
+                || caps.contains(Caps.WebGL)
+                || (caps.contains(Caps.OpenGLES30) && JmeSystem.getPlatform().getOs() != Platform.Os.iOS)) {
             caps.add(Caps.UniformBufferObject);
             limits.put(Limits.UniformBufferObjectMaxBlockSize,
                     getInteger(GL3.GL_MAX_UNIFORM_BLOCK_SIZE));
@@ -596,11 +833,11 @@ public final class GLRenderer implements Renderer {
                     getInteger(GL3.GL_MAX_VERTEX_UNIFORM_BLOCKS));
         }
 
-        if (caps.contains(Caps.OpenGL20)) {
+        if (caps.contains(Caps.OpenGL20) || caps.contains(Caps.OpenGLES30) || caps.contains(Caps.WebGL)) {
             caps.add(Caps.UnpackRowLength);
         }
 
-        if (caps.contains(Caps.OpenGL43) || hasExtension("GL_KHR_debug")) {
+        if (caps.contains(Caps.OpenGL43) || hasExtension("GL_KHR_debug") ) {
             caps.add(Caps.GLDebug);
         }
 
@@ -664,6 +901,52 @@ public final class GLRenderer implements Renderer {
         return nameBuf.get(0) != (byte)0;
     }
 
+    private int getUniformBlockIndex(int program, String uniformBlockName) {
+        if (gl3 != null) {
+            return gl3.glGetUniformBlockIndex(program, uniformBlockName);
+        }
+        return glext.glGetUniformBlockIndex(program, uniformBlockName);
+    }
+
+    private void bindUniformBufferBase(int bindingPoint, int buffer) {
+        if (gl3 != null) {
+            gl3.glBindBufferBase(GL3.GL_UNIFORM_BUFFER, bindingPoint, buffer);
+        } else {
+            glext.glBindBufferBase(GL3.GL_UNIFORM_BUFFER, bindingPoint, buffer);
+        }
+    }
+
+    private void bindUniformBlock(int program, int uniformBlockIndex, int uniformBlockBinding) {
+        if (gl3 != null) {
+            gl3.glUniformBlockBinding(program, uniformBlockIndex, uniformBlockBinding);
+        } else {
+            glext.glUniformBlockBinding(program, uniformBlockIndex, uniformBlockBinding);
+        }
+    }
+
+    private int getProgramResourceIndex(int program, int programInterface, String name) {
+        if (gl4 != null) {
+            return gl4.glGetProgramResourceIndex(program, programInterface, name);
+        }
+        return glext.glGetProgramResourceIndex(program, programInterface, name);
+    }
+
+    private void bindShaderStorageBufferBase(int bindingPoint, int buffer) {
+        if (gl4 != null) {
+            gl4.glBindBufferBase(GL4.GL_SHADER_STORAGE_BUFFER, bindingPoint, buffer);
+        } else {
+            glext.glBindBufferBase(GL4.GL_SHADER_STORAGE_BUFFER, bindingPoint, buffer);
+        }
+    }
+
+    private void bindShaderStorageBlock(int program, int storageBlockIndex, int storageBlockBinding) {
+        if (gl4 != null) {
+            gl4.glShaderStorageBlockBinding(program, storageBlockIndex, storageBlockBinding);
+        } else {
+            glext.glShaderStorageBlockBinding(program, storageBlockIndex, storageBlockBinding);
+        }
+    }
+
     @SuppressWarnings("fallthrough")
     @Override
     public void initialize() {
@@ -679,9 +962,17 @@ public final class GLRenderer implements Renderer {
 
         if (caps.contains(Caps.CoreProfile)) {
             // Core Profile requires VAO to be bound.
-            gl3.glGenVertexArrays(intBuf16);
-            int vaoId = intBuf16.get(0);
-            gl3.glBindVertexArray(vaoId);
+            if(gl3!=null){
+                gl3.glGenVertexArrays(intBuf16);
+                int vaoId = intBuf16.get(0);
+                gl3.glBindVertexArray(vaoId);
+            }else if(gl instanceof GLES_30){
+                ((GLES_30)gl).glGenVertexArrays(intBuf16);
+                int vaoId = intBuf16.get(0);
+                ((GLES_30)gl).glBindVertexArray(vaoId);                
+            }   else{
+                throw new UnsupportedOperationException("Core profile not supported");
+            }
         }
         if (gl2 != null && !(gl instanceof GLES_30)) {
             gl2.glEnable(GL2.GL_VERTEX_PROGRAM_POINT_SIZE);
@@ -690,21 +981,57 @@ public final class GLRenderer implements Renderer {
             }
         }
 
-        IntBuffer tmp = BufferUtils.createIntBuffer(16);
-        gl.glGetInteger(GL.GL_FRAMEBUFFER_BINDING, tmp);
-        tmp.rewind();
-        int fbOnLoad = tmp.get();
-        if(fbOnLoad > 0)
-        {
-            // Override default FB to fbOnLoad. Mostly an iOS fix for scene processors and filters.
-            defaultFBO = fbOnLoad;
-        }
+        // Without FBO support, even querying GL_FRAMEBUFFER_BINDING is invalid.
+        // Otherwise the presentation framebuffer can be nonzero, notably on iOS.
+        defaultFBO = caps.contains(Caps.FrameBuffer) ? getInteger(GL.GL_FRAMEBUFFER_BINDING) : 0;
+        context.boundFBO = defaultFBO;
+        context.boundFB = null;
     }
 
     @Override
     public void invalidateState() {
-        context.reset();
+        // Restore native draw state before resetting the cache to the same defaults.
+        // Do not use applyRenderState(): cached values may no longer match OpenGL.
+        gl.glDisable(GL.GL_DEPTH_TEST);
+        gl.glDepthFunc(GL.GL_LESS);
+        gl.glDepthMask(true);
+        gl.glColorMask(true, true, true, true);
+        gl.glDisable(GL.GL_POLYGON_OFFSET_FILL);
+        gl.glPolygonOffset(0f, 0f);
+        gl.glDisable(GL.GL_CULL_FACE);
+        gl.glCullFace(GL.GL_BACK);
+        gl.glDisable(GL.GL_BLEND);
+        gl.glBlendEquationSeparate(GL2.GL_FUNC_ADD, GL2.GL_FUNC_ADD);
+        gl.glBlendFunc(GL.GL_ONE, GL.GL_ZERO);
+        gl.glDisable(GL.GL_STENCIL_TEST);
+        gl.glStencilOpSeparate(GL.GL_FRONT_AND_BACK, GL.GL_KEEP, GL.GL_KEEP, GL.GL_KEEP);
+        gl.glStencilFuncSeparate(GL.GL_FRONT_AND_BACK, GL.GL_ALWAYS, 0, -1);
+        gl.glLineWidth(1f);
         if (gl2 != null) {
+            gl2.glPolygonMode(GL.GL_FRONT_AND_BACK, GL2.GL_FILL);
+        }
+
+        // Establish native binding defaults without trusting the old cache.
+        gl.glActiveTexture(GL.GL_TEXTURE0);
+        if (caps.contains(Caps.FrameBuffer)) {
+            // Reset both read and draw bindings, including nonzero platform defaults.
+            // Do not select mainFbOverride here: cleanup/resetGLObjects also call
+            // invalidation, and must not allocate or recreate its resources.
+            glfbo.glBindFramebufferEXT(GLFbo.GL_FRAMEBUFFER_EXT, defaultFBO);
+        }
+        if (caps.contains(Caps.SrgbWriteControl) && caps.contains(Caps.Srgb)) {
+            if (mainFrameBufferSrgb) {
+                gl.glEnable(GLExt.GL_FRAMEBUFFER_SRGB_EXT);
+            } else {
+                gl.glDisable(GLExt.GL_FRAMEBUFFER_SRGB_EXT);
+            }
+        }
+
+        context.reset();
+        context.boundFBO = defaultFBO;
+        context.srgbWriteEnabled = mainFrameBufferSrgb;
+        Arrays.fill(vertexAttribDivisorsInvalid, true);
+        if (caps.contains(Caps.OpenGL20)) {
             context.initialDrawBuf = getInteger(GL2.GL_DRAW_BUFFER);
             context.initialReadBuf = getInteger(GL2.GL_READ_BUFFER);
         }
@@ -714,6 +1041,13 @@ public final class GLRenderer implements Renderer {
     public void resetGLObjects() {
         logger.log(Level.FINE, "Resetting objects and invalidating state");
         objManager.resetObjects();
+        for (IntMap.Entry<FrameBufferState> entry : frameBufferStates) {
+            FrameBufferState state = entry.getValue();
+            for (int i = 0; i < state.renderBuffers.size(); i++) {
+                state.renderBuffers.get(i).target.resetObject();
+            }
+        }
+        frameBufferStates.clear();
         statistics.clearMemory();
         invalidateState();
     }
@@ -721,8 +1055,8 @@ public final class GLRenderer implements Renderer {
     @Override
     public void cleanup() {
         logger.log(Level.FINE, "Deleting objects and invalidating state");
+        texUtil.cleanup();
         objManager.deleteAllObjects(this);
-        OpenCLObjectManager.getInstance().deleteAllObjects();
         statistics.clearMemory();
         invalidateState();
     }
@@ -956,9 +1290,14 @@ public final class GLRenderer implements Renderer {
                 || context.backStencilDepthFailOperation != state.getBackStencilDepthFailOperation()
                 || context.backStencilDepthPassOperation != state.getBackStencilDepthPassOperation()
                 || context.frontStencilFunction != state.getFrontStencilFunction()
-                || context.backStencilFunction != state.getBackStencilFunction()) {
+                || context.backStencilFunction != state.getBackStencilFunction()
+                || context.frontStencilReference != state.getFrontStencilReference()
+                || context.backStencilReference != state.getBackStencilReference()
+                || context.frontStencilMask != state.getFrontStencilMask()
+                || context.backStencilMask != state.getBackStencilMask()) {
 
-            context.frontStencilStencilFailOperation = state.getFrontStencilStencilFailOperation();   //terrible looking, I know
+            context.stencilTest = state.isStencilTest();
+            context.frontStencilStencilFailOperation = state.getFrontStencilStencilFailOperation();
             context.frontStencilDepthFailOperation = state.getFrontStencilDepthFailOperation();
             context.frontStencilDepthPassOperation = state.getFrontStencilDepthPassOperation();
             context.backStencilStencilFailOperation = state.getBackStencilStencilFailOperation();
@@ -966,6 +1305,10 @@ public final class GLRenderer implements Renderer {
             context.backStencilDepthPassOperation = state.getBackStencilDepthPassOperation();
             context.frontStencilFunction = state.getFrontStencilFunction();
             context.backStencilFunction = state.getBackStencilFunction();
+            context.frontStencilReference = state.getFrontStencilReference();
+            context.backStencilReference = state.getBackStencilReference();
+            context.frontStencilMask = state.getFrontStencilMask();
+            context.backStencilMask = state.getBackStencilMask();
 
             if (state.isStencilTest()) {
                 gl.glEnable(GL.GL_STENCIL_TEST);
@@ -1207,7 +1550,6 @@ public final class GLRenderer implements Renderer {
     @Override
     public void postFrame() {
         objManager.deleteUnused(this);
-        OpenCLObjectManager.getInstance().deleteUnusedObjects();
         gl.resetStats();
     }
 
@@ -1247,6 +1589,37 @@ public final class GLRenderer implements Renderer {
         }
     }
 
+    private boolean isValidNumber(float v) {
+        return !Float.isNaN(v);
+    }
+
+    private boolean isValidNumber(FloatBuffer fb) {
+        for(int i = 0; i < fb.limit(); i++) {
+            if (!isValidNumber(fb.get(i))) return false;
+        }
+        return true;
+    }
+    
+    private boolean isValidNumber(Vector2f v) {
+        return isValidNumber(v.x) && isValidNumber(v.y);
+    }
+
+    private boolean isValidNumber(Vector3f v) {
+        return isValidNumber(v.x) && isValidNumber(v.y) && isValidNumber(v.z);
+    }
+
+    private boolean isValidNumber(Quaternion q) {
+        return isValidNumber(q.getX()) && isValidNumber(q.getY()) && isValidNumber(q.getZ()) && isValidNumber(q.getW());
+    }
+
+    private boolean isValidNumber(ColorRGBA c) {
+        return isValidNumber(c.r) && isValidNumber(c.g) && isValidNumber(c.b) && isValidNumber(c.a);
+    }
+
+    private boolean isValidNumber(Vector4f c) {
+        return isValidNumber(c.x) && isValidNumber(c.y) && isValidNumber(c.z) && isValidNumber(c.w);
+    }
+
     protected void updateUniform(Shader shader, Uniform uniform) {
         int shaderId = shader.getId();
 
@@ -1282,26 +1655,33 @@ public final class GLRenderer implements Renderer {
         switch (uniform.getVarType()) {
             case Float:
                 Float f = (Float) uniform.getValue();
+                assert isValidNumber(f) : "Invalid float value " + f + " for " + uniform.getBinding();
                 gl.glUniform1f(loc, f.floatValue());
                 break;
             case Vector2:
                 Vector2f v2 = (Vector2f) uniform.getValue();
+                assert isValidNumber(v2) : "Invalid Vector2f value " + v2 + " for " + uniform.getBinding();
                 gl.glUniform2f(loc, v2.getX(), v2.getY());
                 break;
             case Vector3:
                 Vector3f v3 = (Vector3f) uniform.getValue();
+                assert isValidNumber(v3) : "Invalid Vector3f value " + v3 + " for " + uniform.getBinding();
                 gl.glUniform3f(loc, v3.getX(), v3.getY(), v3.getZ());
                 break;
             case Vector4:
                 Object val = uniform.getValue();
                 if (val instanceof ColorRGBA) {
                     ColorRGBA c = (ColorRGBA) val;
+                    assert isValidNumber(c) : "Invalid ColorRGBA value " + c + " for " + uniform.getBinding();
                     gl.glUniform4f(loc, c.r, c.g, c.b, c.a);
                 } else if (val instanceof Vector4f) {
                     Vector4f c = (Vector4f) val;
+                    assert isValidNumber(c) : "Invalid Vector4f value " + c + " for " + uniform.getBinding();
                     gl.glUniform4f(loc, c.x, c.y, c.z, c.w);
                 } else {
                     Quaternion c = (Quaternion) uniform.getValue();
+                    assert isValidNumber(c) : "Invalid Quaternion value " + c + " for "
+                            + uniform.getBinding();
                     gl.glUniform4f(loc, c.getX(), c.getY(), c.getZ(), c.getW());
                 }
                 break;
@@ -1311,11 +1691,15 @@ public final class GLRenderer implements Renderer {
                 break;
             case Matrix3:
                 fb = uniform.getMultiData();
+                assert isValidNumber(fb) : "Invalid Matrix3f value " + uniform.getValue() + " for "
+                        + uniform.getBinding();
                 assert fb.remaining() == 9;
                 gl.glUniformMatrix3(loc, false, fb);
                 break;
             case Matrix4:
                 fb = uniform.getMultiData();
+                assert isValidNumber(fb) : "Invalid Matrix4f value " + uniform.getValue() + " for "
+                        + uniform.getBinding();
                 assert fb.remaining() == 16;
                 gl.glUniformMatrix4(loc, false, fb);
                 break;
@@ -1325,22 +1709,36 @@ public final class GLRenderer implements Renderer {
                 break;
             case FloatArray:
                 fb = uniform.getMultiData();
+                assert isValidNumber(fb) : "Invalid float array value "
+                        + Arrays.asList((float[]) uniform.getValue()) + " for " + uniform.getBinding();
                 gl.glUniform1(loc, fb);
                 break;
             case Vector2Array:
                 fb = uniform.getMultiData();
+                assert isValidNumber(fb) : "Invalid Vector2f array value "
+                        + Arrays.deepToString((Vector2f[]) uniform.getValue()) + " for "
+                        + uniform.getBinding();
                 gl.glUniform2(loc, fb);
                 break;
             case Vector3Array:
                 fb = uniform.getMultiData();
+                assert isValidNumber(fb) : "Invalid Vector3f array value "
+                        + Arrays.deepToString((Vector3f[]) uniform.getValue()) + " for "
+                        + uniform.getBinding();
                 gl.glUniform3(loc, fb);
                 break;
             case Vector4Array:
                 fb = uniform.getMultiData();
+                assert isValidNumber(fb) : "Invalid Vector4f array value "
+                        + Arrays.deepToString((Vector4f[]) uniform.getValue()) + " for "
+                        + uniform.getBinding();
                 gl.glUniform4(loc, fb);
                 break;
             case Matrix4Array:
                 fb = uniform.getMultiData();
+                assert isValidNumber(fb) : "Invalid Matrix4f array value "
+                        + Arrays.deepToString((Matrix4f[]) uniform.getValue()) + " for "
+                        + uniform.getBinding();
                 gl.glUniformMatrix4(loc, false, fb);
                 break;
             case Int:
@@ -1348,7 +1746,8 @@ public final class GLRenderer implements Renderer {
                 gl.glUniform1i(loc, i.intValue());
                 break;
             default:
-                throw new UnsupportedOperationException("Unsupported uniform type: " + uniform.getVarType());
+                throw new UnsupportedOperationException(
+                        "Unsupported uniform type: " + uniform.getVarType() + " for " + uniform.getBinding());
         }
     }
 
@@ -1364,44 +1763,61 @@ public final class GLRenderer implements Renderer {
         assert shader.getId() > 0;
 
         final BufferObject bufferObject = bufferBlock.getBufferObject();
-        if (bufferObject.getUniqueId() == -1 || bufferObject.isUpdateNeeded()) {
-            updateBufferData(bufferObject);
+        final BufferType bufferType = bufferBlock.getType();
+        
+
+        if (bufferObject.isUpdateNeeded()) {
+            if (bufferType == BufferType.ShaderStorageBufferObject) {
+                updateShaderStorageBufferObjectData(bufferObject);
+            } else {
+                updateUniformBufferObjectData(bufferObject);
+            }
         }
 
-        if (!bufferBlock.isUpdateNeeded()) {
-            return;
-        }
+        int usage = resolveUsageHint(bufferObject.getAccessHint(), bufferObject.getNatureHint());
+        if (usage == -1) return; // cpu only
 
         bindProgram(shader);
 
         final int shaderId = shader.getId();
-        final BufferObject.BufferType bufferType = bufferObject.getBufferType();
 
-        bindBuffer(bufferBlock, bufferObject, shaderId, bufferType);
-
-        bufferBlock.clearUpdateNeeded();
-    }
-
-    private void bindBuffer(final ShaderBufferBlock bufferBlock, final BufferObject bufferObject, final int shaderId,
-                            final BufferObject.BufferType bufferType) {
+        int bindingPoint = bufferObject.getBinding();
 
         switch (bufferType) {
             case UniformBufferObject: {
-                final int blockIndex = gl3.glGetUniformBlockIndex(shaderId, bufferBlock.getName());
-                gl3.glBindBufferBase(GL3.GL_UNIFORM_BUFFER, bufferObject.getBinding(), bufferObject.getId());
-                gl3.glUniformBlockBinding(GL3.GL_UNIFORM_BUFFER, blockIndex, bufferObject.getBinding());
+                setUniformBufferObject(bindingPoint, bufferObject); // rebind buffer if needed
+                if (bufferBlock.isUpdateNeeded()) {
+                    int blockIndex = bufferBlock.getLocation();
+                    if (blockIndex < 0) {
+                        blockIndex = getUniformBlockIndex(shaderId, bufferBlock.getName());
+                        bufferBlock.setLocation(blockIndex);
+                    }
+                    if (bufferBlock.getLocation() != NativeObject.INVALID_ID) {
+                        bindUniformBlock(shaderId, bufferBlock.getLocation(), bindingPoint);
+                    } 
+                }
                 break;
             }
             case ShaderStorageBufferObject: {
-                final int blockIndex = gl4.glGetProgramResourceIndex(shaderId, GL4.GL_SHADER_STORAGE_BLOCK, bufferBlock.getName());
-                gl4.glShaderStorageBlockBinding(shaderId, blockIndex, bufferObject.getBinding());
-                gl4.glBindBufferBase(GL4.GL_SHADER_STORAGE_BUFFER, bufferObject.getBinding(), bufferObject.getId());
+                setShaderStorageBufferObject(bindingPoint, bufferObject); // rebind buffer if needed
+                if (bufferBlock.isUpdateNeeded() ) {
+                    int blockIndex = bufferBlock.getLocation();
+                    if (blockIndex < 0) {
+                        blockIndex = getProgramResourceIndex(shaderId, GL4.GL_SHADER_STORAGE_BLOCK, bufferBlock.getName());
+                        bufferBlock.setLocation(blockIndex);
+                    }
+                    if (bufferBlock.getLocation() != NativeObject.INVALID_ID) {
+                        bindShaderStorageBlock(shaderId, bufferBlock.getLocation(), bindingPoint);
+                    }
+                }
                 break;
             }
             default: {
                 throw new IllegalArgumentException("Doesn't support binding of " + bufferType);
             }
         }
+
+        bufferBlock.clearUpdateNeeded();
     }
 
     protected void updateShaderUniforms(Shader shader) {
@@ -1462,7 +1878,7 @@ public final class GLRenderer implements Renderer {
 
             source.setId(id);
             if (debug && caps.contains(Caps.GLDebug)) {
-                if(source.getName() != null) glext.glObjectLabel(GLExt.GL_SHADER, id, source.getName());
+                if(source.getName()!=null) glext.glObjectLabel(GLExt.GL_SHADER, id, source.getName());
             }
         } else {
             throw new RendererException("Cannot recompile shader source");
@@ -1477,7 +1893,6 @@ public final class GLRenderer implements Renderer {
                     + "Only GLSL 1.00 shaders are supported.");
         }
 
-        boolean insertPrecision = false;
         // Upload shader source.
         // Merge the defines and source code.
         stringBuf.setLength(0);
@@ -1485,7 +1900,14 @@ public final class GLRenderer implements Renderer {
         if (language.startsWith("GLSL")) {
             if (version > 100) {
                 stringBuf.append("#version ");
-                stringBuf.append(language.substring(4));
+
+                if (version >= 150 && version < 300 && gles3) {
+                    // upgrade to 300, since it's the minimum version for GLES3.
+                    version = 300;
+                }
+
+                stringBuf.append(version);
+                
                 if (version >= 150) {
                     if(gles3) {
                         stringBuf.append(" es");
@@ -1494,12 +1916,15 @@ public final class GLRenderer implements Renderer {
                         stringBuf.append(" core");
                     }
                 }
+
                 stringBuf.append("\n");
             } else {
-                if (gles2 || gles3) {
+                if (gles3) {
+                    // request GLSL ES (3.00) when compiling under GLES3.
+                    stringBuf.append("#version 300 es\n");
+                } else if (gles2) {
                     // request GLSL ES (1.00) when compiling under GLES2.
                     stringBuf.append("#version 100\n");
-
                 } else {
                     // version 100 does not exist in desktop GLSL.
                     // put version 110 in that case to enable strict checking
@@ -1508,16 +1933,8 @@ public final class GLRenderer implements Renderer {
                 }
             }
 
-            if (gles2 || gles3) {
-                //Inserting precision only to fragment shaders creates some link failures because of different precision between shaders
-                //But adding the precision to all shaders generates rendering glitches in some devices if not set to highp
-                if (source.getType() == ShaderType.Fragment) {
-                    // GLES requires precision qualifier.
-                    insertPrecision = true;
-                }
-            }
         }
-
+        
         if (linearizeSrgbImages) {
             stringBuf.append("#define SRGB 1\n");
         }
@@ -1526,24 +1943,6 @@ public final class GLRenderer implements Renderer {
         stringBuf.append(source.getDefines());
         stringBuf.append(source.getSource());
 
-        if(insertPrecision){
-            // default precision could be defined in GLSLCompat.glsllib so final users can use custom defined precision instead
-            // precision token is not a preprocessor directive therefore it must be placed after #extension tokens to avoid
-            // Error P0001: Extension directive must occur before any non-preprocessor tokens
-            int idx = stringBuf.lastIndexOf("#extension");
-            idx = stringBuf.indexOf("\n", idx);
-
-            if(version>=310) {
-                stringBuf.insert(idx + 1, "precision highp sampler2DMS;\n");
-            }
-            if(version>=300) {
-                stringBuf.insert(idx + 1, "precision highp sampler2DArray;\n");
-                stringBuf.insert(idx + 1, "precision highp sampler2DShadow;\n");
-                stringBuf.insert(idx + 1, "precision highp sampler3D;\n");
-                stringBuf.insert(idx + 1, "precision highp sampler2D;\n");
-            }
-            stringBuf.insert(idx + 1, "precision highp float;\n");
-        }
 
         intBuf1.clear();
         intBuf1.put(0, stringBuf.length());
@@ -1668,7 +2067,7 @@ public final class GLRenderer implements Renderer {
     public void setShader(Shader shader) {
         if (shader == null) {
             throw new IllegalArgumentException("Shader cannot be null");
-        } else {
+        } else {            
             if (shader.isUpdateNeeded()) {
                 updateShaderData(shader);
             }
@@ -1709,8 +2108,15 @@ public final class GLRenderer implements Renderer {
             }
         }
 
+        if (context.boundShaderProgram == shader.getId()) {
+            // Deleting a current program alone merely flags it for deletion.
+            gl.glUseProgram(0);
+            context.boundShaderProgram = 0;
+            context.boundShader = null;
+        }
         gl.glDeleteProgram(shader.getId());
         statistics.onDeleteShader();
+        objManager.unregisterObject(shader);
         shader.resetObject();
     }
 
@@ -1730,6 +2136,7 @@ public final class GLRenderer implements Renderer {
     }
 
     @Override
+    @Deprecated
     public void copyFrameBuffer(FrameBuffer src, FrameBuffer dst, boolean copyDepth) {
         copyFrameBuffer(src, dst, true, copyDepth);
     }
@@ -1747,7 +2154,8 @@ public final class GLRenderer implements Renderer {
             int dstX1;
             int dstY1;
 
-            int prevFBO = context.boundFBO;
+            final int previousFramebuffer = context.boundFBO;
+            FrameBuffer prevFB = context.boundFB;
 
             if (mainFbOverride != null) {
                 if (src == null) {
@@ -1758,16 +2166,16 @@ public final class GLRenderer implements Renderer {
                 }
             }
 
-            if (src != null && src.isUpdateNeeded()) {
+            if (src != null && isFrameBufferUpdateNeeded(src)) {
                 updateFrameBuffer(src);
             }
 
-            if (dst != null && dst.isUpdateNeeded()) {
+            if (dst != null && isFrameBufferUpdateNeeded(dst)) {
                 updateFrameBuffer(dst);
             }
 
             if (src == null) {
-                glfbo.glBindFramebufferEXT(GLFbo.GL_READ_FRAMEBUFFER_EXT, 0);
+                glfbo.glBindFramebufferEXT(GLFbo.GL_READ_FRAMEBUFFER_EXT, defaultFBO);
                 srcX0 = vpX;
                 srcY0 = vpY;
                 srcX1 = vpX + vpW;
@@ -1778,7 +2186,7 @@ public final class GLRenderer implements Renderer {
                 srcY1 = src.getHeight();
             }
             if (dst == null) {
-                glfbo.glBindFramebufferEXT(GLFbo.GL_DRAW_FRAMEBUFFER_EXT, 0);
+                glfbo.glBindFramebufferEXT(GLFbo.GL_DRAW_FRAMEBUFFER_EXT, defaultFBO);
                 dstX0 = vpX;
                 dstY0 = vpY;
                 dstX1 = vpX + vpW;
@@ -1788,6 +2196,8 @@ public final class GLRenderer implements Renderer {
                 dstX1 = dst.getWidth();
                 dstY1 = dst.getHeight();
             }
+
+            toggleFramebufferSrgb(dst);
 
             int mask = 0;
 
@@ -1804,7 +2214,10 @@ public final class GLRenderer implements Renderer {
                     GL.GL_NEAREST);
 
 
-            glfbo.glBindFramebufferEXT(GLFbo.GL_FRAMEBUFFER_EXT, prevFBO);
+            glfbo.glBindFramebufferEXT(GLFbo.GL_FRAMEBUFFER_EXT, previousFramebuffer);
+            context.boundFBO = previousFramebuffer;
+            context.boundFB = prevFB;
+            toggleFramebufferSrgb(prevFB);
         } else {
             throw new RendererException("Framebuffer blitting not supported by the video hardware");
         }
@@ -1841,12 +2254,15 @@ public final class GLRenderer implements Renderer {
         }
     }
 
-    private void updateRenderBuffer(FrameBuffer fb, RenderBuffer rb) {
+    private void updateRenderBuffer(FrameBuffer fb, RenderBuffer rb, FrameBufferState state) {
         int id = rb.getId();
+        // Track before allocating so failures still leave a cleanup path.
+        RenderBufferState buffer = state.getRenderBuffer(rb);
         if (id == -1) {
             glfbo.glGenRenderbuffersEXT(intBuf1);
             id = intBuf1.get(0);
             rb.setId(id);
+            buffer.internalFormat = 0;
         }
 
         if (context.boundRB != id) {
@@ -1861,6 +2277,10 @@ public final class GLRenderer implements Renderer {
         }
 
         GLImageFormat glFmt = texUtil.getImageFormatWithError(rb.getFormat(), fb.isSrgb());
+        if (buffer.internalFormat == glFmt.internalFormat) {
+            // Reattaching an unchanged buffer must not discard its contents.
+            return;
+        }
 
         if (fb.getSamples() > 1 && caps.contains(Caps.FrameBufferMultisample)) {
             int samples = fb.getSamples();
@@ -1879,6 +2299,7 @@ public final class GLRenderer implements Renderer {
                     fb.getWidth(),
                     fb.getHeight());
         }
+        buffer.internalFormat = glFmt.internalFormat;
     }
 
     private int convertAttachmentSlot(int attachmentSlot) {
@@ -1896,14 +2317,30 @@ public final class GLRenderer implements Renderer {
         return GLFbo.GL_COLOR_ATTACHMENT0_EXT + attachmentSlot;
     }
 
+    /**
+     * Updates this texture attachment without changing the viewport, sRGB write
+     * state or read/draw selection, or generating framebuffer mipmaps. See
+     * {@link #updateFrameBufferAttachment(FrameBuffer, RenderBuffer)}.
+     *
+     * @param fb the framebuffer (not null)
+     * @param rb one of its current texture targets (not null)
+     * @throws IllegalArgumentException if the target is not a texture target of {@code fb}
+     */
     public void updateRenderTexture(FrameBuffer fb, RenderBuffer rb) {
+        if (rb == null || rb.getTexture() == null) {
+            throw new IllegalArgumentException("A texture target is required.");
+        }
+        updateFrameBufferAttachment(fb, rb);
+    }
+
+    private void updateRenderTextureInternal(FrameBuffer fb, RenderBuffer rb) {
         Texture tex = rb.getTexture();
         Image image = tex.getImage();
         if (image.isUpdateNeeded()) {
             // Check NPOT requirements
             checkNonPowerOfTwo(tex);
 
-            updateTexImageData(image, tex.getType(), 0, false);
+            updateTexImageData(image, tex.getType(), 0, false, false);
 
             // NOTE: For depth textures, sets nearest/no-mips mode
             // Required to fix "framebuffer unsupported"
@@ -1926,22 +2363,82 @@ public final class GLRenderer implements Renderer {
         }
     }
 
+    /**
+     * Updates one attachment and its native-resource/mipmap bookkeeping. Creates
+     * and temporarily binds {@code fb} if necessary, restoring the previous
+     * framebuffer binding on return (also on failure). Does not change the
+     * viewport, sRGB write state or read/draw selection, or generate framebuffer mipmaps.
+     * <p>
+     * This low-level operation permits temporarily incomplete framebuffers while
+     * attachments are updated in stages. Removed targets are detached and their
+     * owned renderbuffers released, but other target changes remain pending.
+     * Use {@link #updateFrameBuffer(FrameBuffer)} or {@link #setFrameBuffer(FrameBuffer)}
+     * to apply all pending changes and check framebuffer completeness.
+     * <p>
+     * Unlike {@code setFrameBuffer}, this method does not start a new rendering
+     * pass; custom viewport and mip level rendering can continue unchanged.
+     * Select {@code fb} explicitly with {@code setFrameBuffer} before rendering
+     * into it if it was not already current.
+     *
+     * @param fb the framebuffer (not null)
+     * @param rb one of its current targets (not null)
+     * @throws IllegalArgumentException if the target is not attached to {@code fb}
+     */
     public void updateFrameBufferAttachment(FrameBuffer fb, RenderBuffer rb) {
-        boolean needAttach;
-        if (rb.getTexture() == null) {
-            // if it hasn't been created yet, then attach is required.
-            needAttach = rb.getId() == -1;
-            updateRenderBuffer(fb, rb);
-        } else {
-            needAttach = false;
-            updateRenderTexture(fb, rb);
+        if (fb == null || rb == null || !isFrameBufferTarget(fb, rb)) {
+            throw new IllegalArgumentException("The target must belong to this framebuffer.");
         }
-        if (needAttach) {
+        if (!caps.contains(Caps.FrameBuffer)) {
+            throw new RendererException("Framebuffer objects are not supported by the video hardware");
+        }
+        int previousFbo = context.boundFBO;
+        FrameBuffer previousFb = context.boundFB;
+        try {
+            FrameBufferState state = prepareFrameBuffer(fb);
+            final boolean wasDirty = state.attachmentsDirty;
+            // Failures must leave recovery pending. Success must not clear other
+            // invalid attachments or make a clean FBO restart its rendering pass.
+            state.attachmentsDirty = true;
+            if (fb.isUpdateNeeded()) {
+                removeUnusedFrameBufferAttachments(fb, state);
+            }
+            updateFrameBufferAttachment(fb, rb, state);
+            state.attachmentsDirty = wasDirty;
+        } finally {
+            if (context.boundFBO != previousFbo) {
+                glfbo.glBindFramebufferEXT(GLFbo.GL_FRAMEBUFFER_EXT, previousFbo);
+                context.boundFBO = previousFbo;
+                context.boundFB = previousFb;
+            }
+        }
+    }
+
+    private void updateFrameBufferAttachment(FrameBuffer fb, RenderBuffer rb, FrameBufferState state) {
+        Image.Format format = rb.getFormat();
+        boolean depthTarget = rb.getSlot() == FrameBuffer.SLOT_DEPTH
+                || rb.getSlot() == FrameBuffer.SLOT_DEPTH_STENCIL;
+        boolean srgb = !depthTarget && fb.isSrgb();
+        GLImageFormat glFormat = texUtil.getImageFormatWithError(format, srgb);
+        if (!depthTarget && !glFormat.colorRenderable) {
+            throw new RendererException("Framebuffer format " + format
+                    + " is not color-renderable and cannot be used as a color attachment.");
+        } else if (depthTarget && !glFormat.depthRenderable) {
+            throw new RendererException("Framebuffer format " + format
+                    + " is not depth-renderable and cannot be used as a depth attachment.");
+        }
+
+        if (rb.getTexture() == null) {
+            updateRenderBuffer(fb, rb, state);
+            // A surviving renderbuffer may have moved to a different color slot.
             glfbo.glFramebufferRenderbufferEXT(GLFbo.GL_FRAMEBUFFER_EXT,
                     convertAttachmentSlot(rb.getSlot()),
                     GLFbo.GL_RENDERBUFFER_EXT,
                     rb.getId());
+        } else {
+            updateRenderTextureInternal(fb, rb);
         }
+        state.attachmentSlots |= attachmentSlotMask(rb.getSlot());
+        state.setTextureAttachment(rb.getSlot(), rb.getTexture());
     }
 
     private void bindFrameBuffer(FrameBuffer fb) {
@@ -1965,8 +2462,26 @@ public final class GLRenderer implements Renderer {
         }
     }
 
-    public void updateFrameBuffer(FrameBuffer fb) {
-        if (fb.getNumColorBuffers() == 0 && fb.getDepthBuffer() == null) {
+    private void toggleFramebufferSrgb(FrameBuffer fb) {
+        boolean isSrgb = fb == null ? mainFrameBufferSrgb : fb.isSrgb();
+
+        if (isSrgb != context.srgbWriteEnabled) {
+            if (caps.contains(Caps.SrgbWriteControl) && caps.contains(Caps.Srgb)) {
+                if (isSrgb) {
+                    gl.glEnable(GLExt.GL_FRAMEBUFFER_SRGB_EXT);
+                } else {
+                    gl.glDisable(GLExt.GL_FRAMEBUFFER_SRGB_EXT);
+                }
+            }
+            context.srgbWriteEnabled = isSrgb;
+        }
+    }
+
+    private FrameBufferState prepareFrameBuffer(FrameBuffer fb) {
+        if (!caps.contains(Caps.FrameBuffer)) {
+            throw new RendererException("Framebuffer objects are not supported by the video hardware");
+        }
+        if (fb.getNumColorTargets() == 0 && fb.getDepthTarget() == null) {
             throw new IllegalArgumentException("The framebuffer: " + fb
                     + "\nDoesn't have any color/depth buffers");
         }
@@ -1976,26 +2491,93 @@ public final class GLRenderer implements Renderer {
             glfbo.glGenFramebuffersEXT(intBuf1);
             id = intBuf1.get(0);
             fb.setId(id);
+            frameBufferStates.put(id, new FrameBufferState());
             objManager.registerObject(fb);
             statistics.onNewFrameBuffer();
         }
 
         bindFrameBuffer(fb);
+        return frameBufferStates.get(id);
+    }
 
-        FrameBuffer.RenderBuffer depthBuf = fb.getDepthBuffer();
+    private void removeUnusedFrameBufferAttachments(FrameBuffer fb, FrameBufferState state) {
+        int slots = 0;
+        if (fb.getDepthTarget() != null) {
+            slots |= attachmentSlotMask(fb.getDepthTarget().getSlot());
+        }
+        for (int i = 0; i < fb.getNumColorTargets(); i++) {
+            slots |= attachmentSlotMask(fb.getColorTarget(i).getSlot());
+        }
+        int removedSlots = state.attachmentSlots & ~slots;
+        while (removedSlots != 0) {
+            int index = Integer.numberOfTrailingZeros(removedSlots);
+            int slot = index == 16 ? FrameBuffer.SLOT_DEPTH
+                    : index == 17 ? FrameBuffer.SLOT_DEPTH_STENCIL : index;
+            glfbo.glFramebufferRenderbufferEXT(GLFbo.GL_FRAMEBUFFER_EXT,
+                    convertAttachmentSlot(slot), GLFbo.GL_RENDERBUFFER_EXT, 0);
+            state.attachmentSlots &= ~(1 << index);
+            state.setTextureAttachment(slot, null);
+            removedSlots &= removedSlots - 1;
+        }
+        for (int i = state.renderBuffers.size() - 1; i >= 0; i--) {
+            RenderBuffer rb = state.renderBuffers.get(i).target;
+            if (!isFrameBufferTarget(fb, rb)) {
+                deleteRenderBuffer(rb);
+                state.renderBuffers.remove(i);
+            }
+        }
+    }
+
+    public void updateFrameBuffer(FrameBuffer fb) {
+        FrameBufferState state = prepareFrameBuffer(fb);
+        state.attachmentsDirty = true;
+        removeUnusedFrameBufferAttachments(fb, state);
+        // Successful attachments update their own snapshot. Preserve untouched
+        // slots if a later upload/attachment fails part-way through this update.
+        FrameBuffer.RenderBuffer depthBuf = fb.getDepthTarget();
         if (depthBuf != null) {
-            updateFrameBufferAttachment(fb, depthBuf);
+            updateFrameBufferAttachment(fb, depthBuf, state);
         }
 
-        for (int i = 0; i < fb.getNumColorBuffers(); i++) {
-            FrameBuffer.RenderBuffer colorBuf = fb.getColorBuffer(i);
-            updateFrameBufferAttachment(fb, colorBuf);
+        for (int i = 0; i < fb.getNumColorTargets(); i++) {
+            FrameBuffer.RenderBuffer colorBuf = fb.getColorTarget(i);
+            updateFrameBufferAttachment(fb, colorBuf, state);
         }
 
         setReadDrawBuffers(fb);
         checkFrameBufferError();
 
+        // Keep renderer-side invalidation pending through upload/attachment or
+        // completeness failures. The Java target list may never have changed.
+        state.attachmentsDirty = false;
         fb.clearUpdateNeeded();
+    }
+
+    private boolean isFrameBufferUpdateNeeded(FrameBuffer fb) {
+        if (fb.isUpdateNeeded()) {
+            return true;
+        }
+        FrameBufferState state = frameBufferStates.get(fb.getId());
+        return state != null && state.attachmentsDirty;
+    }
+
+    private static int attachmentSlotMask(int slot) {
+        if (slot == FrameBuffer.SLOT_DEPTH) {
+            return 1 << 16;
+        } else if (slot == FrameBuffer.SLOT_DEPTH_STENCIL) {
+            return 1 << 17;
+        } else if (slot < 0 || slot >= 16) {
+            throw new UnsupportedOperationException("Invalid FBO attachment slot: " + slot);
+        }
+        return 1 << slot;
+    }
+
+    private static boolean isFrameBufferTarget(FrameBuffer fb, RenderBuffer rb) {
+        if (fb.getDepthTarget() == rb) {
+            return true;
+        }
+        int slot = rb.getSlot();
+        return slot >= 0 && slot < fb.getNumColorTargets() && fb.getColorTarget(slot) == rb;
     }
 
     public Vector2f[] getFrameBufferSamplePositions(FrameBuffer fb) {
@@ -2021,16 +2603,28 @@ public final class GLRenderer implements Renderer {
 
     @Override
     public void setMainFrameBufferOverride(FrameBuffer fb) {
+        if (fb != null && !caps.contains(Caps.FrameBuffer)) {
+            throw new RendererException("Framebuffer objects are not supported by the video hardware");
+        }
         mainFbOverride = null;
-        if (context.boundFBO == 0) {
+        if (context.boundFB == null && context.boundFBO == defaultFBO) {
             // Main FB is now set to fb, make sure its bound
             setFrameBuffer(fb);
         }
         mainFbOverride = fb;
     }
 
+
+    @Override
+    public FrameBuffer getCurrentFrameBuffer() {
+        if(mainFbOverride!=null){
+            return mainFbOverride;
+        }
+        return context.boundFB;
+    }
+
     public void setReadDrawBuffers(FrameBuffer fb) {
-        if (gl2 == null || gl instanceof GLES_30) {
+        if (gl2 == null) {
             return;
         }
 
@@ -2040,13 +2634,13 @@ public final class GLRenderer implements Renderer {
 
         if (fb != null) {
           
-            if (fb.getNumColorBuffers() == 0) {
+            if (fb.getNumColorTargets() == 0) {
                 // make sure to select NONE as draw buf
                 // no color buffer attached.                
                 gl2.glDrawBuffer(GL.GL_NONE);             
                 gl2.glReadBuffer(GL.GL_NONE);                 
             } else {
-                if (fb.getNumColorBuffers() > limits.get(Limits.FrameBufferAttachments)) {
+                if (fb.getNumColorTargets() > limits.get(Limits.FrameBufferAttachments)) {
                     throw new RendererException("Framebuffer has more color "
                             + "attachments than are supported"
                             + " by the video hardware!");
@@ -2056,21 +2650,21 @@ public final class GLRenderer implements Renderer {
                         throw new RendererException("Multiple render targets "
                                 + " are not supported by the video hardware");
                     }
-                    if (fb.getNumColorBuffers() > limits.get(Limits.FrameBufferMrtAttachments)) {
+                    if (fb.getNumColorTargets() > limits.get(Limits.FrameBufferMrtAttachments)) {
                         throw new RendererException("Framebuffer has more"
                                 + " multi targets than are supported"
                                 + " by the video hardware!");
                     }
 
                     intBuf16.clear();
-                    for (int i = 0; i < fb.getNumColorBuffers(); i++) {
+                    for (int i = 0; i < fb.getNumColorTargets(); i++) {
                         intBuf16.put(GLFbo.GL_COLOR_ATTACHMENT0_EXT + i);
                     }
 
                     intBuf16.flip();
                     glext.glDrawBuffers(intBuf16);
                 } else {
-                    RenderBuffer rb = fb.getColorBuffer(fb.getTargetIndex());
+                    RenderBuffer rb = fb.getColorTarget(fb.getTargetIndex());
                     // select this draw buffer
                     gl2.glDrawBuffer(GLFbo.GL_COLOR_ATTACHMENT0_EXT + rb.getSlot());
                     // select this read buffer
@@ -2087,35 +2681,71 @@ public final class GLRenderer implements Renderer {
             fb = mainFbOverride;
         }
 
-        if (context.boundFB == fb) {
-            if (fb == null || !fb.isUpdateNeeded()) {
+        boolean updateNeeded = fb != null && isFrameBufferUpdateNeeded(fb);
+        if (context.boundFB == fb
+                && context.boundFBO == (fb == null ? defaultFBO : fb.getId())) {
+            if (!updateNeeded) {
+                toggleFramebufferSrgb(fb);
                 return;
             }
         }
 
         if (!caps.contains(Caps.FrameBuffer)) {
-            throw new RendererException("Framebuffer objects are not supported"
-                    + " by the video hardware");
+            if (fb != null) {
+                throw new RendererException("Framebuffer objects are not supported"
+                        + " by the video hardware");
+            }
+            // The window-system framebuffer is the only possible destination.
+            // Restore the cache after invalidation without an unsupported GL call.
+            context.boundFBO = 0;
+            context.boundFB = null;
+            toggleFramebufferSrgb(null);
+            return;
         }
 
         // generate mipmaps for last FB if needed
-        if (context.boundFB != null && (context.boundFB.getMipMapsGenerationHint()!=null?context.boundFB.getMipMapsGenerationHint():generateMipmapsForFramebuffers)) {
-            for (int i = 0; i < context.boundFB.getNumColorBuffers(); i++) {
-                RenderBuffer rb = context.boundFB.getColorBuffer(i);
-                Texture tex = rb.getTexture();
-                if (tex != null && tex.getMinFilter().usesMipMapLevels()) {
-                    try {
-                        final int textureUnitIndex = 0;
-                        setTexture(textureUnitIndex, rb.getTexture());
-                    } catch (TextureUnitException exception) {
-                        throw new RuntimeException("Renderer lacks texture units?");
+        FrameBuffer boundFB = context.boundFB;
+        if (boundFB != null && (boundFB.getMipMapsGenerationHint() != null
+                ? boundFB.getMipMapsGenerationHint()
+                : generateMipmapsForFramebuffers)) {
+            // Use the native attachment snapshot: the Java targets may already
+            // have been replaced with textures that have not been allocated yet.
+            FrameBufferState state = frameBufferStates.get(boundFB.getId());
+            int textureSlots = state == null ? 0 : state.colorTextureSlots;
+            while (textureSlots != 0) {
+                int slot = Integer.numberOfTrailingZeros(textureSlots);
+                textureSlots &= textureSlots - 1;
+                ColorAttachmentState attachment = state.colorTextures[slot];
+                Texture tex = attachment.texture;
+                Image image = attachment.image;
+                if (image.getId() <= 0 || image.getId() != attachment.imageId) {
+                    state.setTextureAttachment(slot, null);
+                    continue;
+                }
+                if (tex.getMinFilter().usesMipMapLevels()
+                        && isMipmapGenerationSupported(image.getFormat(),
+                                linearizeSrgbImages && boundFB.isSrgb()
+                                        ? ColorSpace.sRGB : ColorSpace.Linear)) {
+                    if (image.getMultiSamples() > 1) {
+                        throw new RendererException("Multisample textures do not support mipmaps");
                     }
-                    if (tex.getType() == Texture.Type.CubeMap) {
-                        glfbo.glGenerateMipmapEXT(GL.GL_TEXTURE_CUBE_MAP);
-                    } else {
-                        int textureType = convertTextureType(tex.getType(), tex.getImage().getMultiSamples(), rb.getFace());
-                        glfbo.glGenerateMipmapEXT(textureType);
+                    // The attachment already contains the rendered image. Going through
+                    // setTexture here could upload its CPU data or redefine null-data storage.
+                    int textureType = convertTextureType(tex.getType(), image.getMultiSamples(), -1);
+                    bindTextureAndUnit(textureType, image, 0);
+                    if (!image.hasMipmaps()
+                            && (caps.contains(Caps.OpenGL20) || caps.contains(Caps.OpenGLES30))) {
+                        // A base-level-only upload may have clamped GL_TEXTURE_MAX_LEVEL to 0.
+                        // If a mipmapped filter was selected later, reopen the full range before
+                        // generation; otherwise glGenerateMipmap would generate no lower levels.
+                        gl.glTexParameteri(textureType, GL2.GL_TEXTURE_MAX_LEVEL,
+                                generatedMipMaxLevel(image.getWidth(), image.getHeight(), image.getDepth()));
                     }
+                    glfbo.glGenerateMipmapEXT(textureType);
+                    image.setMipmapsGenerated(true);
+                } else if (tex != null && tex.getMinFilter().usesMipMapLevels()) {
+                    logger.warning("Cannot generate mipmaps for framebuffer texture: " + tex
+                            + " with image format: " + image.getFormat());
                 }
             }
         }
@@ -2123,7 +2753,7 @@ public final class GLRenderer implements Renderer {
         if (fb == null) {
             bindFrameBuffer(null);
         } else {
-            if (fb.isUpdateNeeded()) {
+            if (updateNeeded) {
                 updateFrameBuffer(fb);
             } else {
                 bindFrameBuffer(fb);
@@ -2137,9 +2767,10 @@ public final class GLRenderer implements Renderer {
 
             context.boundFB = fb;
             if (debug && caps.contains(Caps.GLDebug)) {
-                 if (fb.getName() != null) glext.glObjectLabel(GL3.GL_FRAMEBUFFER, fb.getId(), fb.getName());
+                if (fb.getName() != null) glext.glObjectLabel(GL3.GL_FRAMEBUFFER, fb.getId(), fb.getName());
             }
         }
+        toggleFramebufferSrgb(fb);
     }
 
     @Override
@@ -2149,7 +2780,7 @@ public final class GLRenderer implements Renderer {
 
     private void readFrameBufferWithGLFormat(FrameBuffer fb, ByteBuffer byteBuf, int glFormat, int dataType) {
         if (fb != null) {
-            RenderBuffer rb = fb.getColorBuffer();
+            RenderBuffer rb = fb.getColorTarget();
             if (rb == null) {
                 throw new IllegalArgumentException("Specified framebuffer"
                         + " does not have a colorbuffer");
@@ -2171,28 +2802,37 @@ public final class GLRenderer implements Renderer {
         readFrameBufferWithGLFormat(fb, byteBuf, glFormat.format, glFormat.dataType);
     }
 
-    private void deleteRenderBuffer(FrameBuffer fb, RenderBuffer rb) {
-        intBuf1.put(0, rb.getId());
+    private void deleteRenderBuffer(RenderBuffer rb) {
+        int id = rb.getId();
+        if (id == -1 || rb.getTexture() != null) {
+            return;
+        }
+        intBuf1.put(0, id);
         glfbo.glDeleteRenderbuffersEXT(intBuf1);
+        if (context.boundRB == id) {
+            context.boundRB = 0;
+        }
+        rb.resetObject();
     }
 
     @Override
     public void deleteFrameBuffer(FrameBuffer fb) {
         if (fb.getId() != -1) {
             if (context.boundFBO == fb.getId()) {
-                glfbo.glBindFramebufferEXT(GLFbo.GL_FRAMEBUFFER_EXT, 0);
-                context.boundFBO = 0;
+                bindFrameBuffer(null);
+                toggleFramebufferSrgb(null);
             }
 
-            if (fb.getDepthBuffer() != null) {
-                deleteRenderBuffer(fb, fb.getDepthBuffer());
-            }
-            if (fb.getColorBuffer() != null) {
-                deleteRenderBuffer(fb, fb.getColorBuffer());
+            FrameBufferState state = frameBufferStates.remove(fb.getId());
+            if (state != null) {
+                for (int i = 0; i < state.renderBuffers.size(); i++) {
+                    deleteRenderBuffer(state.renderBuffers.get(i).target);
+                }
             }
 
             intBuf1.put(0, fb.getId());
             glfbo.glDeleteFramebuffersEXT(intBuf1);
+            objManager.unregisterObject(fb);
             fb.resetObject();
 
             statistics.onDeleteFrameBuffer();
@@ -2318,7 +2958,11 @@ public final class GLRenderer implements Renderer {
 
         boolean haveMips = true;
         if (image != null) {
-            haveMips = image.isGeneratedMipmapsRequired() || image.hasMipmaps();
+            haveMips = image.hasMipmaps()
+                    || image.isMipmapsGenerated()
+                    || (image.isGeneratedMipmapsRequired()
+                    && isMipmapGenerationSupported(image.getFormat(),
+                            linearizeSrgbImages ? image.getColorSpace() : ColorSpace.Linear));
         }
 
         LastTextureState curState = image.getLastTextureState();
@@ -2328,10 +2972,12 @@ public final class GLRenderer implements Renderer {
             gl.glTexParameteri(target, GL.GL_TEXTURE_MAG_FILTER, convertMagFilter(tex.getMagFilter()));
             curState.magFilter = tex.getMagFilter();
         }
-        if (curState.minFilter != tex.getMinFilter()) {
+        if (curState.minFilter != tex.getMinFilter()
+                || curState.minFilterMipmapsAvailable != haveMips) {
             bindTextureAndUnit(target, image, unit);
             gl.glTexParameteri(target, GL.GL_TEXTURE_MIN_FILTER, convertMinFilter(tex.getMinFilter(), haveMips));
             curState.minFilter = tex.getMinFilter();
+            curState.minFilterMipmapsAvailable = haveMips;
         }
 
         int desiredAnisoFilter = tex.getAnisotropicFilter() == 0
@@ -2374,7 +3020,7 @@ public final class GLRenderer implements Renderer {
         }
 
         ShadowCompareMode texCompareMode = tex.getShadowCompareMode();
-        if ( (gl2 != null || caps.contains(Caps.OpenGLES30)) && curState.shadowCompareMode != texCompareMode) {
+        if (caps.contains(Caps.TextureShadowCompare) && curState.shadowCompareMode != texCompareMode) {
             bindTextureAndUnit(target, image, unit);
             if (texCompareMode != ShadowCompareMode.Off) {
                 gl.glTexParameteri(target, GL2.GL_TEXTURE_COMPARE_MODE, GL2.GL_COMPARE_REF_TO_TEXTURE);
@@ -2502,7 +3148,13 @@ public final class GLRenderer implements Renderer {
      * before being uploaded.
      */
     public void updateTexImageData(Image img, Texture.Type type, int unit, boolean scaleToPot) {
+        updateTexImageData(img, type, unit, scaleToPot, true);
+    }
+
+    private void updateTexImageData(Image img, Texture.Type type, int unit, boolean scaleToPot,
+                                    boolean allowCpuMipmapFallback) {
         int texId = img.getId();
+        boolean textureWasUnuploaded = texId == -1;
         if (texId == -1) {
             // create texture
             gl.glGenTextures(intBuf1);
@@ -2518,28 +3170,82 @@ public final class GLRenderer implements Renderer {
         bindTextureAndUnit(target, img, unit);
 
         int imageSamples = img.getMultiSamples();
+        boolean sourceMipmapsUsable = img.hasMipmaps() && !scaleToPot;
+        boolean needsMipmaps = !sourceMipmapsUsable && img.isGeneratedMipmapsRequired();
+        boolean hwMipmapSupported = needsMipmaps && isMipmapGenerationSupported(img.getFormat(),
+                linearizeSrgbImages ? img.getColorSpace() : ColorSpace.Linear);
+        Image imageForUpload = img;
+        boolean cpuMipmapsGenerated = false;
         if (imageSamples <= 1) {
-            if (!img.hasMipmaps() && img.isGeneratedMipmapsRequired()) {
-                // Image does not have mipmaps, but they are required.
-                // Generate from base level.
+            boolean cpuMipmapFallbackFailed = false;
+            if (needsMipmaps) {
+                /*
+                 * Some formats cannot use glGenerateMipmap because they are not both
+                 * renderable and filterable. On a first upload, fall back to a CPU-built
+                 * mip chain when the image data is suitable. If NPOT scaling is also
+                 * required, build the CPU mips from the resized upload image.
+                 */
+                boolean needsCpuMipmapFallback = !hwMipmapSupported
+                        && allowCpuMipmapFallback
+                        && textureWasUnuploaded
+                        && MipMapGenerator.canGenerateMipmaps(img);
+                if (needsCpuMipmapFallback) {
+                    try {
+                        Image cpuMipmapUploadImage = cloneImageForUpload(img, scaleToPot);
+                        if (cpuMipmapUploadImage != null) {
+                            MipMapGenerator.generateMipMaps(cpuMipmapUploadImage, linearizeSrgbImages,
+                                    img.getColorSpace() == ColorSpace.sRGB);
+                            imageForUpload = cpuMipmapUploadImage;
+                            cpuMipmapsGenerated = true;
+                            scaleToPot = false;
+                            img.setMipmapsGenerated(true);
+                            logger.log(Level.WARNING,
+                                    "Texture " + img + " requires mipmaps, but the format " + img.getFormat()
+                                            + " does not support hardware mipmap generation."
+                                            + " Falling back to CPU mipmap generation.");
+                        }
+                    } catch (RuntimeException exception) {
+                        cpuMipmapFallbackFailed = true;
+                        logger.log(Level.WARNING,
+                                "Texture " + img + " requires mipmaps, but hardware mipmap generation is not supported"
+                                        + " and CPU mipmap generation failed. Mipmaps will not be generated.",
+                                exception);
+                    }
+                }
 
-                if (!caps.contains(Caps.FrameBuffer) && gl2 != null) {
+                /*
+                 * Old desktop GL without FBO support can auto-generate mipmaps during
+                 * texture upload. Newer paths generate explicitly after upload below.
+                 */
+                if (hwMipmapSupported && !caps.contains(Caps.FrameBuffer) && gl2 != null) {
                     gl2.glTexParameteri(target, GL2.GL_GENERATE_MIPMAP, GL.GL_TRUE);
                     img.setMipmapsGenerated(true);
-                } else {
-                    // For OpenGL3 and up.
-                    // We'll generate mipmaps via glGenerateMipmapEXT (see below)
                 }
-            } else if (caps.contains(Caps.OpenGL20) || caps.contains(Caps.OpenGLES30)) {
-                if (img.hasMipmaps()) {
-                    // Image already has mipmaps, set the max level based on the
-                    // number of mipmaps we have.
-                    gl.glTexParameteri(target, GL2.GL_TEXTURE_MAX_LEVEL, img.getMipMapSizes().length - 1);
-                } else {
-                    // Image does not have mipmaps, and they are not required.
-                    // Specify that the texture has no mipmaps.
-                    gl.glTexParameteri(target, GL2.GL_TEXTURE_MAX_LEVEL, 0);
+
+                if (!hwMipmapSupported
+                        && !sourceMipmapsUsable
+                        && !cpuMipmapsGenerated
+                        && !cpuMipmapFallbackFailed) {
+                    logger.log(Level.WARNING, "Texture " + img + " requires mipmaps, but hardware mipmaps generation is not supported. Mipmaps will not be generated.");
                 }
+            }
+
+            /*
+             * Clamp the mip range to the levels actually uploaded. This is still
+             * needed when mipmaps are not requested, otherwise GL may sample
+             * missing levels left from a previous texture state. When hardware
+             * mipmap generation is pending, reopen the full generated range in
+             * case an earlier upload clamped this texture to the base level.
+             */
+            boolean canSetTextureMaxLevel = caps.contains(Caps.OpenGL20) || caps.contains(Caps.OpenGLES30);
+            boolean hasUploadMipmaps = sourceMipmapsUsable || cpuMipmapsGenerated;
+            int uploadWidth = scaleToPot ? FastMath.nearestPowerOfTwo(img.getWidth()) : imageForUpload.getWidth();
+            int uploadHeight = scaleToPot ? FastMath.nearestPowerOfTwo(img.getHeight()) : imageForUpload.getHeight();
+            int maxLevel = textureMaxLevelForUpload(canSetTextureMaxLevel, needsMipmaps, hwMipmapSupported,
+                    hasUploadMipmaps, cpuMipmapsGenerated ? imageForUpload.getMipMapSizes() : img.getMipMapSizes(),
+                    generatedMipMaxLevel(uploadWidth, uploadHeight, imageForUpload.getDepth()));
+            if (maxLevel >= 0) {
+                gl.glTexParameteri(target, GL2.GL_TEXTURE_MAX_LEVEL, maxLevel);
             }
         } else {
             // Check if graphics card doesn't support multisample textures
@@ -2581,11 +3287,8 @@ public final class GLRenderer implements Renderer {
             }
         }
 
-        Image imageForUpload;
         if (scaleToPot) {
             imageForUpload = MipMapGenerator.resizeToPowerOf2(img);
-        } else {
-            imageForUpload = img;
         }
         if (target == GL.GL_TEXTURE_CUBE_MAP) {
             List<ByteBuffer> data = imageForUpload.getData();
@@ -2620,14 +3323,85 @@ public final class GLRenderer implements Renderer {
             img.setMultiSamples(imageSamples);
         }
 
-        if (caps.contains(Caps.FrameBuffer) || gl2 == null) {
-            if (!img.hasMipmaps() && img.isGeneratedMipmapsRequired() && img.getData(0) != null) {
-                glfbo.glGenerateMipmapEXT(target);
-                img.setMipmapsGenerated(true);
-            }
+        if (needsMipmaps && hwMipmapSupported
+                && (caps.contains(Caps.FrameBuffer) || gl2 == null)
+                && img.getData(0) != null
+                && !img.isMipmapsGenerated()) {
+            glfbo.glGenerateMipmapEXT(target);
+            img.setMipmapsGenerated(true);
         }
 
         img.clearUpdateNeeded();
+    }
+
+    private boolean isMipmapGenerationSupported(Image.Format format, ColorSpace colorSpace) {
+        GLImageFormat gf = texUtil.getImageFormat(format, colorSpace == ColorSpace.sRGB);
+        return gf != null && gf.colorRenderable && gf.filterable;
+    }
+
+    static int textureMaxLevelForUpload(boolean canSetTextureMaxLevel,
+                                        boolean needsMipmaps,
+                                        boolean hwMipmapSupported,
+                                        boolean hasUploadMipmaps,
+                                        int[] uploadMipMapSizes,
+                                        int generatedMipMaxLevel) {
+        if (!canSetTextureMaxLevel) {
+            return -1;
+        }
+        if (needsMipmaps && hwMipmapSupported) {
+            return generatedMipMaxLevel;
+        }
+        if (!hasUploadMipmaps) {
+            return 0;
+        }
+        return uploadMipMapSizes.length - 1;
+    }
+
+    static int generatedMipMaxLevel(int width, int height, int depth) {
+        int maxDimension = Math.max(Math.max(width, height), Math.max(1, depth));
+        int maxLevel = 0;
+        while (maxDimension > 1) {
+            maxDimension >>= 1;
+            maxLevel++;
+        }
+        return maxLevel;
+    }
+
+    private Image cloneImageForUpload(Image image, boolean scaleToPot) {
+        if (scaleToPot) {
+            return MipMapGenerator.resizeToPowerOf2(image);
+        }
+
+        ArrayList<ByteBuffer> data = new ArrayList<>(image.getData().size());
+        for (ByteBuffer buffer : image.getData()) {
+            if (buffer == null) {
+                return null;
+            }
+            data.add(ByteBufferUtils.duplicate(buffer));
+        }
+        return new Image(image.getFormat(), image.getWidth(), image.getHeight(), image.getDepth(),
+                data, null, image.getColorSpace());
+    }
+
+    private boolean needsGeneratedMipmaps(Image image) {
+        if (!image.isGeneratedMipmapsRequired() || image.isMipmapsGenerated()) {
+            return false;
+        }
+
+        // GPU-only images are generated when leaving their framebuffer, not by
+        // re-uploading empty image data when the texture is sampled. Keep the
+        // upload path's validation for invalid mipmapped multisample textures.
+        if (image.getMultiSamples() <= 1 && image.getData(0) == null) {
+            return false;
+        }
+
+        if (isMipmapGenerationSupported(image.getFormat(),
+                linearizeSrgbImages ? image.getColorSpace() : ColorSpace.Linear)) {
+            return true;
+        }
+
+        return image.getId() == -1
+                && MipMapGenerator.canGenerateMipmaps(image);
     }
 
     @Override
@@ -2635,9 +3409,9 @@ public final class GLRenderer implements Renderer {
         if (unit < 0 || unit >= RenderContext.maxTextureUnits) {
             throw new TextureUnitException();
         }
-
+        
         Image image = tex.getImage();
-        if (image.isUpdateNeeded() || (image.isGeneratedMipmapsRequired() && !image.isMipmapsGenerated())) {
+        if (image.isUpdateNeeded() || needsGeneratedMipmaps(image)) {
             // Check NPOT requirements
             boolean scaleToPot = false;
 
@@ -2666,7 +3440,57 @@ public final class GLRenderer implements Renderer {
             if (tex.getName() != null) glext.glObjectLabel(GL.GL_TEXTURE, tex.getImage().getId(), tex.getName());
         }
     }
+    
+    @Override
+    public void setTextureImage(int unit, TextureImage tex) throws TextureUnitException {
+        if (unit < 0 || unit >= RenderContext.maxTextureUnits) {
+            throw new TextureUnitException();
+        }
+        WeakReference<Image> ref = context.boundTextures[unit];
+        boolean bindRequired = tex.clearUpdateNeeded() || ref == null || ref.get() != tex.getImage().getWeakRef().get();
+        setTexture(unit, tex.getTexture());
+        if (gl4 != null && bindRequired) {
+            tex.bindImage(gl4, texUtil, unit);
+        }
+    }
+    
+    @Override
+    public void setUniformBufferObject(int bindingPoint, BufferObject bufferObject) {
+        if (bufferObject.isUpdateNeeded()) {
+            updateUniformBufferObjectData(bufferObject);
+        }
 
+        if (context.boundBO[bindingPoint] == null || context.boundBO[bindingPoint].get() != bufferObject) {
+            bindUniformBufferBase(bindingPoint, bufferObject.getId());
+            bufferObject.setBinding(bindingPoint);
+            context.boundBO[bindingPoint] = bufferObject.getWeakRef();
+        }
+
+        bufferObject.setBinding(bindingPoint);
+
+        if (debug && caps.contains(Caps.GLDebug)) {
+            if (bufferObject.getName() != null) glext.glObjectLabel(GLExt.GL_BUFFER, bufferObject.getId(), bufferObject.getName());
+        }
+
+    }
+
+    @Override
+    public void setShaderStorageBufferObject(int bindingPoint, BufferObject bufferObject) {
+        if (bufferObject.isUpdateNeeded()) {
+            updateShaderStorageBufferObjectData(bufferObject);
+        }
+        if (context.boundSsbo[bindingPoint] == null
+                || context.boundSsbo[bindingPoint].get() != bufferObject) {
+            bindShaderStorageBufferBase(bindingPoint, bufferObject.getId());
+            bufferObject.setBinding(bindingPoint);
+            context.boundSsbo[bindingPoint] = bufferObject.getWeakRef();
+        }
+        bufferObject.setBinding(bindingPoint);
+
+        if (debug && caps.contains(Caps.GLDebug)) {
+            if (bufferObject.getName() != null) glext.glObjectLabel(GLExt.GL_BUFFER, bufferObject.getId(), bufferObject.getName());
+        }
+    }
 
     /**
      * @deprecated Use modifyTexture(Texture2D dest, Image src, int destX, int destY, int srcX, int srcY, int areaW, int areaH)
@@ -2685,8 +3509,9 @@ public final class GLRenderer implements Renderer {
             logger.log(Level.WARNING, "Incompatible texture subimage");
         }
         int target = convertTextureType(tex.getType(), pixels.getMultiSamples(), -1);
+        bindTextureAndUnit(target, tex.getImage(), textureUnitIndex);
         texUtil.uploadSubTexture(target, pixels, 0, x, y,
-                0, 0, pixels.getWidth(), pixels.getHeight(), linearizeSrgbImages);
+                0, 0, pixels.getWidth(), pixels.getHeight(), linearizeSrgbImages, tex.getImage().getColorSpace());
     }
 
      /**
@@ -2713,8 +3538,9 @@ public final class GLRenderer implements Renderer {
             logger.log(Level.WARNING, "Incompatible texture subimage");
         }
         int target = convertTextureType(dest.getType(), src.getMultiSamples(), -1);
+        bindTextureAndUnit(target, dest.getImage(), textureUnitIndex);
         texUtil.uploadSubTexture(target, src, 0, destX, destY,
-                srcX, srcY, areaW, areaH, linearizeSrgbImages);
+                srcX, srcY, areaW, areaH, linearizeSrgbImages, dest.getImage().getColorSpace());
     }
 
     @Override
@@ -2724,6 +3550,19 @@ public final class GLRenderer implements Renderer {
             intBuf1.put(0, texId);
             intBuf1.position(0).limit(1);
             gl.glDeleteTextures(intBuf1);
+            // Clear native-name snapshots before the driver can reuse this name,
+            // even if the same Image is uploaded again before the next FBO bind.
+            for (IntMap.Entry<FrameBufferState> entry : frameBufferStates) {
+                entry.getValue().invalidateImage(texId);
+            }
+            for (int unit = 0; unit < context.boundTextures.length; unit++) {
+                WeakReference<Image> reference = context.boundTextures[unit];
+                Image boundImage = reference == null ? null : reference.get();
+                if (boundImage != null && boundImage.getId() == texId) {
+                    context.boundTextures[unit] = null;
+                }
+            }
+            objManager.unregisterObject(image);
             image.resetObject();
 
             statistics.onDeleteTexture();
@@ -2834,23 +3673,63 @@ public final class GLRenderer implements Renderer {
         vb.clearUpdateNeeded();
     }
 
+    private int resolveUsageHint(BufferObject.AccessHint ah, BufferObject.NatureHint nh) {
+        switch (ah) {
+            case Dynamic: {
+                switch (nh) {
+                    case Draw:
+                        return GL.GL_DYNAMIC_DRAW;
+                    case Read:
+                        return GL4.GL_DYNAMIC_READ;
+                    case Copy:
+                        return GL.GL_DYNAMIC_COPY;
+                }
+            }
+            case Stream: {
+                switch (nh) {
+                    case Draw:
+                        return GL.GL_STREAM_DRAW;
+                    case Read:
+                        return GL.GL_STREAM_READ;
+                    case Copy:
+                        return GL.GL_STREAM_COPY;
+                }
+            }
+            case Static: {
+                switch (nh) {
+                    case Draw:
+                        return GL.GL_STATIC_DRAW;
+                    case Read:
+                        return GL.GL_STATIC_READ;
+                    case Copy:
+                        return GL.GL_STATIC_COPY;
+                }
+            }
+            default:
+        }
+        return -1;
+    }
+
     @Override
-    public void updateBufferData(final BufferObject bo) {
+    public void updateShaderStorageBufferObjectData(BufferObject bo) {
+        if (!caps.contains(Caps.ShaderStorageBufferObject)) throw new IllegalArgumentException("The current video hardware doesn't support shader storage buffer objects ");
+        updateBufferData(GL4.GL_SHADER_STORAGE_BUFFER, bo);
+    }
 
-        int maxSize = Integer.MAX_VALUE;
+    @Override
+    public void updateUniformBufferObjectData(BufferObject bo) {
+        if (!caps.contains(Caps.UniformBufferObject)) throw new IllegalArgumentException("The current video hardware doesn't support uniform buffer objects");
+        updateBufferData(GL4.GL_UNIFORM_BUFFER, bo);
+    }
 
-        final BufferObject.BufferType bufferType = bo.getBufferType();
-
-        if (!caps.contains(bufferType.getRequiredCaps())) {
-            throw new IllegalArgumentException("The current video hardware doesn't support " + bufferType);
-        }
-
-        final ByteBuffer data = bo.computeData(maxSize);
-        if (data == null) {
-            throw new IllegalArgumentException("Can't upload BO without data.");
-        }
-
+    private void updateBufferData(int type, BufferObject bo) {
         int bufferId = bo.getId();
+        int usage = resolveUsageHint(bo.getAccessHint(), bo.getNatureHint());
+        if (usage == -1) {
+            deleteBuffer(bo);
+            return; // CpuOnly
+        }
+
         if (bufferId == -1) {
 
             // create buffer
@@ -2863,26 +3742,29 @@ public final class GLRenderer implements Renderer {
             objManager.registerObject(bo);
         }
 
-        data.rewind();
+        DirtyRegionsIterator it = bo.getDirtyRegions();
+        BufferRegion reg;
 
-        switch (bufferType) {
-            case UniformBufferObject: {
-                gl3.glBindBuffer(GL3.GL_UNIFORM_BUFFER, bufferId);
-                gl3.glBufferData(GL4.GL_UNIFORM_BUFFER, data, GL3.GL_DYNAMIC_DRAW);
-                gl3.glBindBuffer(GL4.GL_UNIFORM_BUFFER, 0);
+        while ((reg = it.next()) != null) {
+            gl.glBindBuffer(type, bufferId);
+            if (reg.isFullBufferRegion()) {
+                ByteBuffer bbf = bo.getData();
+                if (logger.isLoggable(java.util.logging.Level.FINER)) {
+                    logger.log(java.util.logging.Level.FINER, "Update full buffer {0} with {1} bytes", new Object[] { bo, bbf.remaining() });
+                }
+                gl.glBufferData(type, bbf, usage);
+                gl.glBindBuffer(type, 0);
+                reg.clearDirty();
                 break;
-            }
-            case ShaderStorageBufferObject: {
-                gl4.glBindBuffer(GL4.GL_SHADER_STORAGE_BUFFER, bufferId);
-                gl4.glBufferData(GL4.GL_SHADER_STORAGE_BUFFER, data, GL4.GL_DYNAMIC_COPY);
-                gl4.glBindBuffer(GL4.GL_SHADER_STORAGE_BUFFER, 0);
-                break;
-            }
-            default: {
-                throw new IllegalArgumentException("Doesn't support binding of " + bufferType);
+            } else {
+                if (logger.isLoggable(java.util.logging.Level.FINER)) {
+                    logger.log(java.util.logging.Level.FINER, "Update region {0} of {1}", new Object[] { reg, bo });
+                }
+                gl.glBufferSubData(type, reg.getStart(), reg.getData());
+                gl.glBindBuffer(type, 0);
+                reg.clearDirty();
             }
         }
-
         bo.clearUpdateNeeded();
     }
 
@@ -2894,6 +3776,8 @@ public final class GLRenderer implements Renderer {
             intBuf1.put(0, bufId);
             intBuf1.position(0).limit(1);
             gl.glDeleteBuffers(intBuf1);
+            invalidateBufferBindings(bufId, true);
+            objManager.unregisterObject(vb);
             vb.resetObject();
 
             //statistics.onDeleteVertexBuffer();
@@ -2913,8 +3797,49 @@ public final class GLRenderer implements Renderer {
         intBuf1.flip();
 
         gl.glDeleteBuffers(intBuf1);
-
+        invalidateBufferBindings(bufferId, false);
+        objManager.unregisterObject(bo);
         bo.resetObject();
+    }
+
+    private void invalidateBufferBindings(int bufferId, boolean clearAttributes) {
+        if (context.boundArrayVBO == bufferId) {
+            context.boundArrayVBO = 0;
+        }
+        if (context.boundElementArrayVBO == bufferId) {
+            context.boundElementArrayVBO = 0;
+        }
+        if (context.boundPixelPackPBO == bufferId) {
+            context.boundPixelPackPBO = 0;
+        }
+        for (int i = 0; i < context.boundBO.length; i++) {
+            WeakReference<BufferObject> uniform = context.boundBO[i];
+            BufferObject uniformBuffer = uniform == null ? null : uniform.get();
+            if (uniform != null && (uniformBuffer == null || uniformBuffer.getId() == bufferId)) {
+                context.boundBO[i] = null;
+            }
+            WeakReference<BufferObject> storage = context.boundSsbo[i];
+            BufferObject storageBuffer = storage == null ? null : storage.get();
+            if (storage != null && (storageBuffer == null || storageBuffer.getId() == bufferId)) {
+                context.boundSsbo[i] = null;
+            }
+        }
+        if (clearAttributes) {
+            // Interleaved attributes retain their logical VB, not the backing
+            // buffer ID. Invalidate the finite attribute cache conservatively.
+            // Enabled arrays stay enabled; the next draw refreshes pointers.
+            for (int i = 0; i < context.boundAttribs.length; i++) {
+                WeakReference<VertexBuffer> ref = context.boundAttribs[i];
+                // A GC cleanup clone need not retain instance metadata, and
+                // the cached weak referent may already have been collected.
+                if (ref != null && caps.contains(Caps.MeshInstancing)) {
+                    glext.glVertexAttribDivisorARB(i, 0);
+                    context.boundAttribDivisors[i] = 0;
+                    vertexAttribDivisorsInvalid[i] = false;
+                }
+                context.boundAttribs[i] = null;
+            }
+        }
     }
 
     public void clearVertexAttribs() {
@@ -2922,13 +3847,13 @@ public final class GLRenderer implements Renderer {
         for (int i = 0; i < attribList.oldLen; i++) {
             int idx = attribList.oldList[i];
             gl.glDisableVertexAttribArray(idx);
-            VertexBuffer buffer = context.boundAttribs[idx].get();
-            if (buffer != null && buffer.isInstanced()) {
+            if (context.boundAttribDivisors[idx] != 0) {
                 glext.glVertexAttribDivisorARB(idx, 0);
+                context.boundAttribDivisors[idx] = 0;
             }
             context.boundAttribs[idx] = null;
         }
-        context.attribIndexList.copyNewToOld();
+        attribList.copyNewToOld();
     }
 
     public void setVertexAttrib(VertexBuffer vb, VertexBuffer idb) {
@@ -2974,14 +3899,33 @@ public final class GLRenderer implements Renderer {
             slotsRequired = vb.getNumComponents() / 4;
         }
 
+        // External GL code may have changed even a previously unused slot.
+        // Reestablish zero lazily; positive spans are reapplied below after reset.
+        for (int i = 0; i < slotsRequired; i++) {
+            int slot = loc + i;
+            if (vertexAttribDivisorsInvalid[slot]) {
+                if (!vb.isInstanced() && caps.contains(Caps.MeshInstancing)) {
+                    glext.glVertexAttribDivisorARB(slot, 0);
+                }
+                vertexAttribDivisorsInvalid[slot] = false;
+            }
+        }
+
         if (vb.isUpdateNeeded() && idb == null) {
             updateBufferData(vb);
         }
 
         WeakReference<VertexBuffer>[] attribs = context.boundAttribs;
+        int instanceSpan = vb.isInstanced() ? vb.getInstanceSpan() : 0;
         for (int i = 0; i < slotsRequired; i++) {
-            if (!context.attribIndexList.moveToNew(loc + i)) {
-                gl.glEnableVertexAttribArray(loc + i);
+            int slot = loc + i;
+            if (!context.attribIndexList.moveToNew(slot)) {
+                gl.glEnableVertexAttribArray(slot);
+            }
+            // The span can change even when the same buffer remains bound.
+            if (context.boundAttribDivisors[slot] != instanceSpan) {
+                glext.glVertexAttribDivisorARB(slot, instanceSpan);
+                context.boundAttribDivisors[slot] = instanceSpan;
             }
         }
         if (attribs[loc]==null||attribs[loc].get() != vb) {
@@ -3024,13 +3968,6 @@ public final class GLRenderer implements Renderer {
 
             for (int i = 0; i < slotsRequired; i++) {
                 int slot = loc + i;
-                if (vb.isInstanced() && (attribs[slot] == null || attribs[slot].get() == null || !attribs[slot].get().isInstanced())) {
-                    // non-instanced -> instanced
-                    glext.glVertexAttribDivisorARB(slot, vb.getInstanceSpan());
-                } else if (!vb.isInstanced() && attribs[slot] != null && attribs[slot].get() != null && attribs[slot].get().isInstanced()) {
-                    // instanced -> non-instanced
-                    glext.glVertexAttribDivisorARB(slot, 0);
-                }
                 attribs[slot] = vb.getWeakRef();
             }
         }
@@ -3221,10 +4158,6 @@ public final class GLRenderer implements Renderer {
 
     private void renderMeshDefault(Mesh mesh, int lod, int count, VertexBuffer[] instanceData) {
 
-        // Here while count is still passed in.  Can be removed when/if
-        // the method is collapsed again.  -pspeed
-        count = Math.max(mesh.getInstanceCount(), count);
-
         VertexBuffer interleavedData = mesh.getBuffer(Type.InterleavedData);
         if (interleavedData != null && interleavedData.isUpdateNeeded()) {
             updateBufferData(interleavedData);
@@ -3274,7 +4207,8 @@ public final class GLRenderer implements Renderer {
             return;
         }
 
-        if (count > 1 && !caps.contains(Caps.MeshInstancing)) {
+        int instanceCount = Math.max(mesh.getInstanceCount(), count);
+        if (instanceCount > 1 && !caps.contains(Caps.MeshInstancing)) {
             throw new RendererException("Mesh instancing is not supported by the video hardware");
         }
 
@@ -3286,41 +4220,29 @@ public final class GLRenderer implements Renderer {
         if (gl4 != null && mesh.getMode().equals(Mode.Patch)) {
             gl4.glPatchParameter(mesh.getPatchVertexCount());
         }
-        statistics.onMeshDrawn(mesh, lod, count);
+        statistics.onMeshDrawn(mesh, lod, instanceCount);
 //        if (ctxCaps.GL_ARB_vertex_array_object){
 //            renderMeshVertexArray(mesh, lod, count);
 //        }else{
-        renderMeshDefault(mesh, lod, count, instanceData);
+        renderMeshDefault(mesh, lod, instanceCount, instanceData);
 //        }
     }
 
     @Override
     public void setMainFrameBufferSrgb(boolean enableSrgb) {
         // Gamma correction
-        if (!caps.contains(Caps.Srgb) && enableSrgb) {
+        if ((!caps.contains(Caps.SrgbWriteControl) || !caps.contains(Caps.Srgb)) && enableSrgb) {
             // Not supported, sorry.
             logger.warning("sRGB framebuffer is not supported " +
                     "by video hardware, but was requested.");
 
+            mainFrameBufferSrgb = false;
             return;
         }
 
-        setFrameBuffer(null);
-
-        if (enableSrgb) {
-            if (
-                // Workaround: getBoolean(GLExt.GL_FRAMEBUFFER_SRGB_CAPABLE_EXT) causes error 1280 (invalid enum) on macos
-                JmeSystem.getPlatform().getOs() != Platform.Os.MacOS
-                && !getBoolean(GLExt.GL_FRAMEBUFFER_SRGB_CAPABLE_EXT)
-            ) {
-                logger.warning("Driver claims that default framebuffer " + "is not sRGB capable. Enabling anyway.");
-            }
-
-            gl.glEnable(GLExt.GL_FRAMEBUFFER_SRGB_EXT);
-
-            logger.log(Level.FINER, "SRGB FrameBuffer enabled (Gamma Correction)");
-        } else {
-            gl.glDisable(GLExt.GL_FRAMEBUFFER_SRGB_EXT);
+        mainFrameBufferSrgb = enableSrgb;
+        if (context.boundFB == null && context.boundFBO == defaultFBO) {
+            toggleFramebufferSrgb(null);
         }
     }
 
@@ -3333,6 +4255,9 @@ public final class GLRenderer implements Renderer {
 
     @Override
     public int[] generateProfilingTasks(int numTasks) {
+        if (!caps.contains(Caps.GpuTimerQuery)) {
+            throw new RendererException("GPU timer queries are not supported by the current renderer");
+        }
         IntBuffer ids = BufferUtils.createIntBuffer(numTasks);
         gl.glGenQueries(numTasks, ids);
         return BufferUtils.getIntArray(ids);
@@ -3340,22 +4265,42 @@ public final class GLRenderer implements Renderer {
 
     @Override
     public void startProfiling(int taskId) {
+        if (!caps.contains(Caps.GpuTimerQuery)) {
+            throw new RendererException("GPU timer queries are not supported by the current renderer");
+        }
         gl.glBeginQuery(GL.GL_TIME_ELAPSED, taskId);
     }
 
     @Override
     public void stopProfiling() {
+        if (!caps.contains(Caps.GpuTimerQuery)) {
+            throw new RendererException("GPU timer queries are not supported by the current renderer");
+        }
         gl.glEndQuery(GL.GL_TIME_ELAPSED);
     }
 
     @Override
     public long getProfilingTime(int taskId) {
+        if (!caps.contains(Caps.GpuTimerQuery)) {
+            throw new RendererException("GPU timer queries are not supported by the current renderer");
+        }
         return gl.glGetQueryObjectui64(taskId, GL.GL_QUERY_RESULT);
     }
 
     @Override
     public boolean isTaskResultAvailable(int taskId) {
+        if (!caps.contains(Caps.GpuTimerQuery)) {
+            throw new RendererException("GPU timer queries are not supported by the current renderer");
+        }
         return gl.glGetQueryObjectiv(taskId, GL.GL_QUERY_RESULT_AVAILABLE) == 1;
+    }
+
+    @Override
+    public boolean isGpuTimingDisjoint() {
+        if (!caps.contains(Caps.GpuTimerQuery)) {
+            throw new RendererException("GPU timer queries are not supported by the current renderer");
+        }
+        return gl.isGpuTimingDisjoint();
     }
 
     @Override
@@ -3415,10 +4360,29 @@ public final class GLRenderer implements Renderer {
      */
     @Override
     public boolean isMainFrameBufferSrgb() {
-        if (!caps.contains(Caps.Srgb)) {
+        if (!caps.contains(Caps.Srgb) || !caps.contains(Caps.SrgbWriteControl)) {
             return false;
         } else {
-            return gl.glIsEnabled(GLExt.GL_FRAMEBUFFER_SRGB_EXT);
+            return mainFrameBufferSrgb;
         }
+    }
+
+    //TODO: How should the GL4 specific functionalities here be exposed? Via the renderer?
+    public GL4 getGl4(){
+        return gl4;
+    }
+
+    @Override
+    public void deleteFence(GLFence fence) {
+        if(gl4 != null && fence.getId() != NativeObject.INVALID_ID){
+            gl4.glDeleteSync(fence);
+            objManager.unregisterObject(fence);
+            fence.resetObject();
+        }
+    }
+
+    @Override
+    public void registerNativeObject(NativeObject nativeObject) {
+        objManager.registerObject(nativeObject);
     }
 }

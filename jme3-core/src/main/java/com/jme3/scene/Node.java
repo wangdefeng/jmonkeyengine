@@ -37,7 +37,10 @@ import com.jme3.collision.Collidable;
 import com.jme3.collision.CollisionResults;
 import com.jme3.export.JmeExporter;
 import com.jme3.export.JmeImporter;
+import com.jme3.light.Light;
+import com.jme3.light.LightList;
 import com.jme3.material.Material;
+import com.jme3.scene.threadwarden.SceneGraphThreadWarden;
 import com.jme3.util.SafeArrayList;
 import com.jme3.util.clone.Cloner;
 import java.io.IOException;
@@ -125,12 +128,26 @@ public class Node extends Spatial {
     @Override
     protected void setLightListRefresh() {
         super.setLightListRefresh();
+        boolean hasGlobalLights = false;
         for (Spatial child : children.getArray()) {
             if ((child.refreshFlags & RF_LIGHTLIST) != 0) {
+                if( !hasGlobalLights && (child.refreshFlags & RF_GLOBAL_LIGHTS) != 0){
+                    hasGlobalLights = true;
+                }
                 continue;
             }
-
             child.setLightListRefresh();
+        }
+        if(hasGlobalLights){
+            refreshFlags |= RF_GLOBAL_LIGHTS;
+            Node p = this.parent;
+            while (p != null) {
+                if ((p.refreshFlags & RF_GLOBAL_LIGHTS) != 0) {
+                    break;
+                }
+                p.refreshFlags |= RF_GLOBAL_LIGHTS;
+                p = p.parent;
+            }
         }
     }
 
@@ -201,6 +218,7 @@ public class Node extends Spatial {
      *  that would change state.
      */
     void invalidateUpdateList() {
+        assert SceneGraphThreadWarden.assertOnCorrectThread(this);
         updateListValid = false;
         if (parent != null) {
             parent.invalidateUpdateList();
@@ -240,15 +258,47 @@ public class Node extends Spatial {
         }
     }
 
+    private void findGlobalLights(Spatial sp, LightList list) {
+        LightList lights = sp.getLocalLightList();
+        for (Light l : lights) {
+            if (l.isGlobal()) {
+                list.add(l);
+            }
+        }
+
+        if(sp instanceof Node){
+            Node n = (Node) sp;
+            List<Spatial> children = n.getChildren();
+            for (int i = 0; i < children.size(); i++) {
+                Spatial child = children.get(i);
+                // No dirty-flag pruning: a global collection rebuilds the root's
+                // complete list, so clean branches must contribute too.
+                findGlobalLights(child, list);
+            }
+        }
+    }
+
     @Override
     public void updateGeometricState() {
         if (refreshFlags == 0) {
             // This branch has no geometric state that requires updates.
             return;
         }
-        if ((refreshFlags & RF_LIGHTLIST) != 0) {
+        boolean updateGlobalLights = (refreshFlags & RF_GLOBAL_LIGHTS) != 0;
+        if ((refreshFlags & RF_LIGHTLIST) != 0 || (updateGlobalLights && parent == null)) {
+            // Global collection replaces the root's previous list, even when
+            // the global refresh came from an already-dirty descendant.
             updateWorldLightList();
         }
+
+        if (updateGlobalLights){
+            // if root node, we collect the global lights
+            if (getParent() == null){ 
+                findGlobalLights(this, worldLights);
+            }
+            refreshFlags &= ~RF_GLOBAL_LIGHTS;
+        }
+
         if ((refreshFlags & RF_TRANSFORM) != 0) {
             // combine with parent transforms- same for all spatial
             // subclasses.
@@ -266,6 +316,13 @@ public class Node extends Spatial {
             // NOTE 9/19/09
             // Although it does save a round trip,
             for (Spatial child : children.getArray()) {
+                if (updateGlobalLights){
+                    // we might have new global lights coming from a different
+                    // branch of the scene graph, so we need to propagate the
+                    // refresh flags down to all the children of every branch
+                    child.refreshFlags |= RF_LIGHTLIST;
+                    child.refreshFlags |= RF_GLOBAL_LIGHTS;
+                }
                 child.updateGeometricState();
             }
         }
@@ -344,6 +401,7 @@ public class Node extends Spatial {
      * @throws IllegalArgumentException if child is null or this
      */
     public int attachChildAt(Spatial child, int index) {
+        assert SceneGraphThreadWarden.assertOnCorrectThread(this);
         if (child == null) {
             throw new IllegalArgumentException("child cannot be null");
         }
@@ -428,8 +486,12 @@ public class Node extends Spatial {
      * @return the child at the supplied index.
      */
     public Spatial detachChildAt(int index) {
+        assert SceneGraphThreadWarden.assertOnCorrectThread(this);
         Spatial child = children.remove(index);
         if (child != null) {
+            // Refresh while the old parent is still reachable, so global lights
+            // anywhere in the detached subtree also invalidate the old root.
+            child.setLightListRefresh();
             child.setParent(null);
             logger.log(Level.FINE, "{0}: Child removed.", this);
 
@@ -441,8 +503,6 @@ public class Node extends Spatial {
             // XXX: Not necessary? Since child will have transform updated
             // when attached anyway.
             child.setTransformRefresh();
-            // lights are also inherited from parent
-            child.setLightListRefresh();
             child.setMatParamOverrideRefresh();
 
             invalidateUpdateList();
@@ -455,6 +515,7 @@ public class Node extends Spatial {
      * node.
      */
     public void detachAllChildren() {
+        assert SceneGraphThreadWarden.assertOnCorrectThread(this);
         // Note: this could be a bit more efficient if it delegated
         // to a private method that avoided setBoundRefresh(), etc.
         // for every child and instead did one in here at the end.
@@ -483,6 +544,7 @@ public class Node extends Spatial {
      * @param index2 The index of the second child to swap
      */
     public void swapChildren(int index1, int index2) {
+        assert SceneGraphThreadWarden.assertOnCorrectThread(this);
         Spatial c2 = children.get(index2);
         Spatial c1 = children.remove(index1);
         children.add(index1, c2);
@@ -562,6 +624,7 @@ public class Node extends Spatial {
 
     @Override
     public void setMaterial(Material mat) {
+        assert SceneGraphThreadWarden.assertOnCorrectThread(this);
         for (int i = 0; i < children.size(); i++) {
             children.get(i).setMaterial(mat);
         }
@@ -625,22 +688,23 @@ public class Node extends Spatial {
      /**
      * Returns flat list of Spatials implementing the specified class AND
      * with name matching the specified pattern.
-     * <P>
+     *
      * Note that we are <i>matching</i> the pattern, therefore the pattern
      * must match the entire pattern (i.e. it behaves as if it is sandwiched
      * between "^" and "$").
      * You can set regex modes, like case insensitivity, by using the (?X)
      * or (?X:Y) constructs.
-     * </P> <P>
-     * By design, it is always safe to code loops like:<PRE>
+     *
+     * <p>By design, it is always safe to code loops like:</p>
+     * <PRE>
      *     for (Spatial spatial : node.descendantMatches(AClass.class, "regex"))
      * </PRE>
-     * <P>
+     *
      * "Descendants" does not include self, per the definition of the word.
      * To test for descendants AND self, you must do a
      * <code>node.matches(aClass, aRegex)</code> +
      * <code>node.descendantMatches(aClass, aRegex)</code>.
-     * <P>
+     *
      *
      * @param <T> the type of Spatial returned
      * @param spatialSubclass Subclass which matching Spatials must implement.
@@ -771,13 +835,35 @@ public class Node extends Spatial {
         if (children != null) {
             for (Spatial child : children.getArray()) {
                 child.parent = this;
+                invalidateReadTransform(child);
+                // Carry pending global-light discovery from loaded descendants toward the root.
+                refreshFlags |= child.refreshFlags & RF_GLOBAL_LIGHTS;
             }
         }
         super.read(importer);
     }
 
+    /**
+     * Invalidates transforms that a loaded control may have computed before its
+     * subtree acquired a parent. Lazy world-transform and bound getters update
+     * their dirty ancestor path first, so a still-transform-dirty branch needs
+     * no further traversal.
+     */
+    private static void invalidateReadTransform(Spatial spatial) {
+        if ((spatial.refreshFlags & RF_TRANSFORM) != 0) {
+            return;
+        }
+        spatial.refreshFlags |= RF_TRANSFORM | RF_BOUND;
+        if (spatial instanceof Node) {
+            for (Spatial child : ((Node) spatial).children.getArray()) {
+                invalidateReadTransform(child);
+            }
+        }
+    }
+
     @Override
     public void setModelBound(BoundingVolume modelBound) {
+        assert SceneGraphThreadWarden.assertOnCorrectThread(this);
         if (children != null) {
             for (Spatial child : children.getArray()) {
                 child.setModelBound(modelBound != null ? modelBound.clone(null) : null);
@@ -787,6 +873,7 @@ public class Node extends Spatial {
 
     @Override
     public void updateModelBound() {
+        assert SceneGraphThreadWarden.assertOnCorrectThread(this);
         if (children != null) {
             for (Spatial child : children.getArray()) {
                 child.updateModelBound();

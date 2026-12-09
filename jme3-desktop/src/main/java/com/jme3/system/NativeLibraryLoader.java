@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2022 jMonkeyEngine
+ * Copyright (c) 2009-2023 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -32,14 +32,26 @@
 package com.jme3.system;
 
 import java.io.*;
-import java.net.MalformedURLException;
 import java.net.URL;
 import java.net.URLConnection;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.Collections;
+import java.util.List;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+
+import com.jme3.system.NativeLibraries.LibraryInfo;
+import com.jme3.util.res.Resources;
+import com.jme3.nativebootstrap.common.OperatingSystem;
+import com.jme3.nativebootstrap.directories.NativeDirectories;
+import com.jme3.nativebootstrap.directories.DirectoryCandidate;
 
 /**
  * Utility class to register, extract, and load native libraries.
@@ -51,11 +63,8 @@ import java.util.logging.Logger;
  * <br>
  * Example:<br>
  * <pre>
- * NativeLibraryLoader.registerNativeLibrary("mystuff", Platform.Windows32, "native/windows/mystuff.dll");
  * NativeLibraryLoader.registerNativeLibrary("mystuff", Platform.Windows64, "native/windows/mystuff64.dll");
- * NativeLibraryLoader.registerNativeLibrary("mystuff", Platform.Linux32,   "native/linux/libmystuff.so");
  * NativeLibraryLoader.registerNativeLibrary("mystuff", Platform.Linux64,   "native/linux/libmystuff64.so");
- * NativeLibraryLoader.registerNativeLibrary("mystuff", Platform.MacOSX32,  "native/macosx/libmystuff.jnilib");
  * NativeLibraryLoader.registerNativeLibrary("mystuff", Platform.MacOSX64,  "native/macosx/libmystuff.jnilib");
  * </pre>
  * <br>
@@ -68,17 +77,59 @@ import java.util.logging.Logger;
  * @author Kirill Vainer
  */
 public final class NativeLibraryLoader {
-    
+    /**
+     * System property containing the filesystem directory where native libraries
+     * should be extracted to or loaded from.
+     */
+    public static final String CUSTOM_EXTRACTION_FOLDER_PROPERTY = "com.jme3.NativeLibraryExtractionFolder";
+
+    /**
+     * System property controlling whether native libraries should be extracted
+     * from the classpath before loading. Defaults to {@code true}. When false,
+     * {@link #CUSTOM_EXTRACTION_FOLDER_PROPERTY} must specify existing natives.
+     */
+    public static final String EXTRACT_NATIVE_LIBRARIES_PROPERTY = "com.jme3.ExtractNativeLibraries";
+
+    /** Base directory for the automatic native cache. */
+    public static final String CACHE_FOLDER_PROPERTY = "com.jme3.CacheFolder";
+
     private static final Logger logger = Logger.getLogger(NativeLibraryLoader.class.getName());
-    private static final byte[] buf = new byte[1024 * 100];
     private static File extractionFolderOverride = null;
     private static File extractionFolder = null;
-    
-    private static final HashMap<NativeLibrary.Key, NativeLibrary> nativeLibraryMap
-            = new HashMap<NativeLibrary.Key, NativeLibrary>();
-    
+    private static List<DirectoryCandidate> extractionCandidates = null;
+    private static int extractionRootIndex = 0; // extraction root to try next
+    private static Boolean extractNativeLibrariesOverride = null;
+    private static final Map<NativeLibrary, String> loadedLibraries = new HashMap<>();
+
+    private static final HashMap<NativeLibrary.Key, NativeLibrary> nativeLibraryMap = new HashMap<>();
+
+    static {
+        configureNativeProperties();
+        NativeLibraries.registerDefaultLibraries();
+    }
+
     /**
-     * Register a new known library.
+     * Register a new native library.
+     *
+     * This simply registers a known library, the actual extraction and loading
+     * is performed by calling {@link #loadNativeLibrary(java.lang.String, boolean) }.
+     */
+    public static synchronized void registerNativeLibrary(NativeLibrary library) {
+        nativeLibraryMap.put(library.getKey(), library);
+    }
+
+    /**
+     * Register a new native library.
+     *
+     * This simply registers a known library, the actual extraction and loading is performed by calling
+     * {@link #loadNativeLibrary(java.lang.String, boolean) }.
+     */
+    public static synchronized void registerNativeLibrary(LibraryInfo library) {
+        library.getNativeVariants().forEach(NativeLibraryLoader::registerNativeLibrary);
+    }
+
+    /**
+     * Register a new native library.
      * 
      * This simply registers a known library, the actual extraction and loading
      * is performed by calling {@link #loadNativeLibrary(java.lang.String, boolean) }.
@@ -92,14 +143,14 @@ public final class NativeLibraryLoader {
      * @param extractAsName The filename that the library should be extracted as,
      * if null, use the same name as in the path.
      */
-    public static void registerNativeLibrary(String name, Platform platform,
+    public static synchronized void registerNativeLibrary(String name, Platform platform,
             String path, String extractAsName) {
         nativeLibraryMap.put(new NativeLibrary.Key(name, platform),
                 new NativeLibrary(name, platform, path, extractAsName));
     }
     
     /**
-     * Register a new known JNI library.
+     * Register a new native library.
      * 
      * This simply registers a known library, the actual extraction and loading
      * is performed by calling {@link #loadNativeLibrary(java.lang.String, boolean) }.
@@ -114,90 +165,9 @@ public final class NativeLibraryLoader {
      * corresponding to this library. Must be compatible with the platform 
      * argument.
      */
-    public static void registerNativeLibrary(String name, Platform platform,
+    public static synchronized void registerNativeLibrary(String name, Platform platform,
             String path) {
         registerNativeLibrary(name, platform, path, null);
-    }
-    
-    static {
-        // LWJGL
-        registerNativeLibrary("lwjgl", Platform.Windows32, "native/windows/lwjgl.dll");
-        registerNativeLibrary("lwjgl", Platform.Windows64, "native/windows/lwjgl64.dll");
-        registerNativeLibrary("lwjgl", Platform.Linux32,   "native/linux/liblwjgl.so");
-        registerNativeLibrary("lwjgl", Platform.Linux64,   "native/linux/liblwjgl64.so");
-        registerNativeLibrary("lwjgl", Platform.MacOSX32,  "native/macosx/liblwjgl.dylib");
-        registerNativeLibrary("lwjgl", Platform.MacOSX64,  "native/macosx/liblwjgl.dylib");
-
-        // OpenAL
-        // For OSX: Need to add lib prefix when extracting
-        registerNativeLibrary("openal", Platform.Windows32, "native/windows/OpenAL32.dll");
-        registerNativeLibrary("openal", Platform.Windows64, "native/windows/OpenAL64.dll");
-        registerNativeLibrary("openal", Platform.Linux32,   "native/linux/libopenal.so");
-        registerNativeLibrary("openal", Platform.Linux64,   "native/linux/libopenal64.so");
-        registerNativeLibrary("openal", Platform.MacOSX32,  "native/macosx/openal.dylib", "libopenal.dylib");
-        registerNativeLibrary("openal", Platform.MacOSX64,  "native/macosx/openal.dylib", "libopenal.dylib");
-
-        // LWJGL 3.x
-        registerNativeLibrary("lwjgl3", Platform.Windows32, "native/windows/lwjgl32.dll");
-        registerNativeLibrary("lwjgl3", Platform.Windows64, "native/windows/lwjgl.dll");
-        registerNativeLibrary("lwjgl3", Platform.Linux32, "native/linux/liblwjgl32.so");
-        registerNativeLibrary("lwjgl3", Platform.Linux64, "native/linux/liblwjgl.so");
-        registerNativeLibrary("lwjgl3", Platform.MacOSX32, "native/macosx/liblwjgl.dylib");
-        registerNativeLibrary("lwjgl3", Platform.MacOSX64, "native/macosx/liblwjgl.dylib");
-
-        // GLFW for LWJGL 3.x
-        registerNativeLibrary("glfw-lwjgl3", Platform.Windows32, "native/windows/glfw32.dll");
-        registerNativeLibrary("glfw-lwjgl3", Platform.Windows64, "native/windows/glfw.dll");
-        registerNativeLibrary("glfw-lwjgl3", Platform.Linux32, "native/linux/libglfw32.so");
-        registerNativeLibrary("glfw-lwjgl3", Platform.Linux64, "native/linux/libglfw.so");
-        registerNativeLibrary("glfw-lwjgl3", Platform.MacOSX32, "native/macosx/libglfw.dylib");
-        registerNativeLibrary("glfw-lwjgl3", Platform.MacOSX64, "native/macosx/libglfw.dylib");
-
-        // jemalloc for LWJGL 3.x
-        registerNativeLibrary("jemalloc-lwjgl3", Platform.Windows32, "native/windows/jemalloc32.dll");
-        registerNativeLibrary("jemalloc-lwjgl3", Platform.Windows64, "native/windows/jemalloc.dll");
-        registerNativeLibrary("jemalloc-lwjgl3", Platform.Linux32, "native/linux/libjemalloc32.so");
-        registerNativeLibrary("jemalloc-lwjgl3", Platform.Linux64, "native/linux/libjemalloc.so");
-        registerNativeLibrary("jemalloc-lwjgl3", Platform.MacOSX32, "native/macosx/libjemalloc.dylib");
-        registerNativeLibrary("jemalloc-lwjgl3", Platform.MacOSX64, "native/macosx/libjemalloc.dylib");
-
-        // OpenAL for LWJGL 3.x
-        // For OSX: Need to add lib prefix when extracting
-        registerNativeLibrary("openal-lwjgl3", Platform.Windows32, "native/windows/OpenAL32.dll");
-        registerNativeLibrary("openal-lwjgl3", Platform.Windows64, "native/windows/OpenAL.dll");
-        registerNativeLibrary("openal-lwjgl3", Platform.Linux32, "native/linux/libopenal32.so");
-        registerNativeLibrary("openal-lwjgl3", Platform.Linux64, "native/linux/libopenal.so");
-        registerNativeLibrary("openal-lwjgl3", Platform.MacOSX32, "native/macosx/openal.dylib", "libopenal.dylib");
-        registerNativeLibrary("openal-lwjgl3", Platform.MacOSX64, "native/macosx/openal.dylib", "libopenal.dylib");
-
-        // BulletJme
-        registerNativeLibrary("bulletjme", Platform.Windows32, "native/windows/x86/bulletjme.dll");
-        registerNativeLibrary("bulletjme", Platform.Windows64, "native/windows/x86_64/bulletjme.dll");
-        registerNativeLibrary("bulletjme", Platform.Windows_ARM64, "native/windows/arm64/bulletjme.dll");
-        registerNativeLibrary("bulletjme", Platform.Linux32,   "native/linux/x86/libbulletjme.so");
-        registerNativeLibrary("bulletjme", Platform.Linux64,   "native/linux/x86_64/libbulletjme.so");
-        registerNativeLibrary("bulletjme", Platform.Linux_ARM32, "native/linux/arm32/libbulletjme.so");
-        registerNativeLibrary("bulletjme", Platform.Linux_ARM64, "native/linux/arm64/libbulletjme.so");
-        registerNativeLibrary("bulletjme", Platform.MacOSX32,  "native/osx/x86/libbulletjme.dylib");
-        registerNativeLibrary("bulletjme", Platform.MacOSX64,  "native/osx/x86_64/libbulletjme.dylib");
-        registerNativeLibrary("bulletjme", Platform.MacOSX_ARM64,  "native/osx/arm64/libbulletjme.dylib");
-
-        // JInput
-        // For OSX: Need to rename extension jnilib -> dylib when extracting
-        registerNativeLibrary("jinput", Platform.Windows32, "native/windows/jinput-raw.dll");
-        registerNativeLibrary("jinput", Platform.Windows64, "native/windows/jinput-raw_64.dll");
-        registerNativeLibrary("jinput", Platform.Linux32,   "native/windows/libjinput-linux.so");
-        registerNativeLibrary("jinput", Platform.Linux64,   "native/windows/libjinput-linux64.so");
-        registerNativeLibrary("jinput", Platform.MacOSX32,  "native/macosx/libjinput-osx.jnilib", "libjinput-osx.dylib");
-        registerNativeLibrary("jinput", Platform.MacOSX64,  "native/macosx/libjinput-osx.jnilib", "libjinput-osx.dylib");
-        
-        // JInput Auxiliary (only required on Windows)
-        registerNativeLibrary("jinput-dx8", Platform.Windows32, "native/windows/jinput-dx8.dll");
-        registerNativeLibrary("jinput-dx8", Platform.Windows64, "native/windows/jinput-dx8_64.dll");
-        registerNativeLibrary("jinput-dx8", Platform.Linux32,   null);
-        registerNativeLibrary("jinput-dx8", Platform.Linux64,   null);
-        registerNativeLibrary("jinput-dx8", Platform.MacOSX32,  null);
-        registerNativeLibrary("jinput-dx8", Platform.MacOSX64,  null);
     }
     
     private NativeLibraryLoader() {
@@ -222,155 +192,169 @@ public final class NativeLibraryLoader {
     }
     
     /**
-     * Specify a custom location where native libraries should
-     * be extracted to. Ensure this is a unique path not used
-     * by other applications to extract their libraries.
+     * Specify a custom root for private native extraction directories.
      * Set to <code>null</code> to restore default
      * functionality.
      * 
-     * @param path Path where to extract native libraries.
+     * @param path Root where private native directories are created.
      */
-    public static void setCustomExtractionFolder(String path) {
-        extractionFolderOverride = new File(path).getAbsoluteFile();
+    public static synchronized void setCustomExtractionFolder(String path) {
+        extractionFolderOverride = path == null ? null : new File(path).getAbsoluteFile();
+        extractionFolder = null;
+        extractionRootIndex = 0;
+        extractionCandidates = null;
+        configureNativeProperties();
     }
 
     /**
-     * Returns the folder where native libraries will be extracted.
-     * This is automatically determined at run-time based on the 
-     * following criteria:<br>
-     * <ul>
-     * <li>If a {@link #setCustomExtractionFolder(java.lang.String) custom
-     * extraction folder} has been specified, it is returned.
-     * <li>If the user can write to the working folder, then it 
-     * is returned.</li>
-     * <li>Otherwise, the {@link JmeSystem#getStorageFolder() storage folder}
-     * is used, to prevent collisions, a special subfolder is used
-     * called <code>natives_&lt;hash&gt;</code> where &lt;hash&gt;
-     * is computed automatically as the XOR of the classpath hash code
-     * and the last modified date of this class.
-     * </ul>
-     * 
-     * @return Path where natives will be extracted to.
+     * Returns the configured custom extraction folder.
+     *
+     * @return the programmatic override if set, otherwise the
+     *         {@link #CUSTOM_EXTRACTION_FOLDER_PROPERTY} system property
      */
-    public static File getExtractionFolder() {
+    public static synchronized File getCustomExtractionFolder() {
         if (extractionFolderOverride != null) {
             return extractionFolderOverride;
         }
-        if (extractionFolder == null) {
-            File workingFolder = new File("").getAbsoluteFile();
-            if (!workingFolder.canWrite()) {
-                setExtractionFolderToUserCache();
-            } else {
-                try {
-                    File file = new File(workingFolder + File.separator + ".jmetestwrite");
-                    file.createNewFile();
-                    file.delete();
-                    extractionFolder = workingFolder;
-                } catch (Exception e) {
-                    setExtractionFolderToUserCache();
-                }
-            }
+
+        String extractionFolderProperty = System.getProperty(CUSTOM_EXTRACTION_FOLDER_PROPERTY);
+        if (extractionFolderProperty != null && !extractionFolderProperty.trim().isEmpty()) {
+            return new File(extractionFolderProperty).getAbsoluteFile();
         }
-        return extractionFolder;
+
+        return null;
     }
-    
+
     /**
-     * Determine jME3's cache folder for the user account based on the OS.
-     * 
-     * If the OS cache folder is missing, the assumption is that this
-     * particular version of the OS does not have a dedicated cache folder,
-     * hence, we use the user's home folder instead as the root.
-     * 
-     * The folder returned is as follows:<br>
-     * <ul>
-     * <li>Windows: ~\AppData\Local\jme3</li>
-     * <li>Mac OS X: ~/Library/Caches/jme3</li>
-     * <li>Linux: ~/.cache/jme3</li>
-     * </ul>
-     * 
-     * @return the user cache folder.
+     * Specify whether native libraries should be extracted from the classpath
+     * before loading. When false, configure a folder containing the native
+     * files with {@link #setCustomExtractionFolder(String)} or
+     * {@link #CUSTOM_EXTRACTION_FOLDER_PROPERTY}.
+     *
+     * @param extractNativeLibraries true to extract classpath natives, false to
+     *                               load existing files from the extraction folder
      */
-    private static File getJmeUserCacheFolder() {
-        File userHomeFolder = new File(System.getProperty("user.home"));
-        File userCacheFolder = null;
-        
-        switch (JmeSystem.getPlatform()) {
-            case Linux32:
-            case Linux64:
-                userCacheFolder = new File(userHomeFolder, ".cache");
-                break;
-            case MacOSX32:
-            case MacOSX64:
-            case MacOSX_PPC32:
-            case MacOSX_PPC64:
-                userCacheFolder = new File(new File(userHomeFolder, "Library"), "Caches");
-                break;
-            case Windows32:
-            case Windows64:
-                userCacheFolder = new File(new File(userHomeFolder, "AppData"), "Local");
-                break;
-        }
-        
-        if (userCacheFolder == null || !userCacheFolder.exists()) {
-            // Fallback to home directory if cache folder is missing
-            return new File(userHomeFolder, ".jme3");
-        }
-        
-        return new File(userCacheFolder, "jme3");
+    public static synchronized void setExtractNativeLibraries(boolean extractNativeLibraries) {
+        extractNativeLibrariesOverride = extractNativeLibraries;
     }
 
-    private static void setExtractionFolderToUserCache() {
-        File extractFolderInHome = getJmeUserCacheFolder();
-        
-        if (!extractFolderInHome.exists()) {
-            extractFolderInHome.mkdir();
-        }
-        
-        extractionFolder = new File(extractFolderInHome, "natives_" + Integer.toHexString(computeNativesHash()));
-        
-        if (!extractionFolder.exists()) {
-            extractionFolder.mkdir();
-        }
-        
-        logger.log(Level.WARNING, "Working directory is not writable. "
-                                + "Natives will be extracted to:\n{0}", 
-                                extractionFolder);
+    /**
+     * Clears the programmatic extraction flag override.
+     */
+    public static synchronized void clearExtractNativeLibrariesOverride() {
+        extractNativeLibrariesOverride = null;
     }
 
-    private static int computeNativesHash() {
-        URLConnection conn = null;
-        try {
-            String classpath = System.getProperty("java.class.path");
-            URL url = Thread.currentThread().getContextClassLoader().getResource("com/jme3/system/NativeLibraryLoader.class");
+    /**
+     * Returns whether native libraries should be extracted before loading.
+     *
+     * @return the programmatic override if set, otherwise the
+     *         {@link #EXTRACT_NATIVE_LIBRARIES_PROPERTY} system property,
+     *         defaulting to true
+     */
+    public static synchronized boolean isExtractNativeLibraries() {
+        if (extractNativeLibrariesOverride != null) {
+            return extractNativeLibrariesOverride;
+        }
 
-            StringBuilder sb = new StringBuilder(url.toString());
-            if (sb.indexOf("jar:") == 0) {
-                sb.delete(0, 4);
-                sb.delete(sb.indexOf("!"), sb.length());
-                sb.delete(sb.lastIndexOf("/") + 1, sb.length());
-            }
+        String extractNativeLibrariesProperty = System.getProperty(EXTRACT_NATIVE_LIBRARIES_PROPERTY);
+        return extractNativeLibrariesProperty == null
+                || extractNativeLibrariesProperty.trim().isEmpty()
+                || Boolean.parseBoolean(extractNativeLibrariesProperty);
+    }
+
+    /**
+     * Returns the folder where native libraries will be extracted or loaded from.
+     * Extraction uses a fresh private directory scheduled for deletion on JVM
+     * exit; an abrupt termination may leave it behind. Without extraction, a
+     * custom folder containing the native files must be configured.
+     * @return the folder used to extract or load native libraries
+     * @throws IllegalStateException if extraction is disabled without a custom folder
+     */
+    public static synchronized File getExtractionFolder() {
+        if (!isExtractNativeLibraries()) {
+            File custom = getCustomExtractionFolder();
+            if (custom != null) return custom;
+            throw new IllegalStateException("Native library extraction is disabled; configure "
+                    + CUSTOM_EXTRACTION_FOLDER_PROPERTY + " with a directory containing the native files.");
+        }
+        if (extractionFolder != null) return extractionFolder;
+
+        UnsatisfiedLinkError error = new UnsatisfiedLinkError(
+                "Cannot find a suitable extraction folder for native libraries.");
+        if (extractionCandidates == null) {
             try {
-                url = new URL(sb.toString());
-            } catch (MalformedURLException ex) {
-                throw new UnsupportedOperationException(ex);
-            }
-
-            conn = url.openConnection();
-            int hash = classpath.hashCode() ^ (int) conn.getLastModified();
-            return hash;
-        } catch (IOException ex) {
-            throw new UnsupportedOperationException(ex);
-        } finally {
-            if (conn != null) {
-                try {
-                    conn.getInputStream().close();
-                    conn.getOutputStream().close();
-                } catch (IOException ex) { }
+                extractionCandidates = getExtractionCandidates();
+            } catch (SecurityException | IllegalArgumentException | UnsupportedOperationException failure) {
+                error.addSuppressed(failure);
+                throw error;
             }
         }
+        while (extractionRootIndex < extractionCandidates.size()) {
+            DirectoryCandidate candidate = extractionCandidates.get(extractionRootIndex);
+            try {
+                File directory = candidate.get().toFile();
+                extractionFolder = directory;
+                return directory;
+            } catch (UncheckedIOException | SecurityException | IllegalArgumentException
+                    | UnsupportedOperationException failure) {
+                error.addSuppressed(new IOException("Cannot use native extraction root: " + candidate.root(), failure));
+            }
+            extractionRootIndex++;
+        }
+        extractionRootIndex = 0;
+        extractionCandidates = null;
+        throw error;
     }
-    
-    public static File[] getJarsWithNatives() {
+
+    private static List<DirectoryCandidate> getExtractionCandidates() {
+        configureNativeProperties();
+        File custom = getCustomExtractionFolder();
+        List<Path> preferred = custom == null ? Collections.emptyList() : Collections.singletonList(custom.toPath());
+        return NativeDirectories.candidates("jme3", preferred, NativeLibraryLoader::getOperatingSystem);
+    }
+
+    private static void configureNativeProperties() {
+        String cache = System.getProperty(CACHE_FOLDER_PROPERTY);
+        if (cache != null && !cache.trim().isEmpty()) {
+            File directory = new File(cache);
+            if (!directory.isAbsolute() || !directory.isDirectory()) {
+                logger.warning(CACHE_FOLDER_PROPERTY
+                        + " must be an absolute path and must exist. Falling back to default cache location.");
+                return;
+            }
+            System.setProperty("natives.cacheDir", cache);
+        }
+    }
+
+    private static OperatingSystem getOperatingSystem() {
+        switch (JmeSystem.getPlatform().getOs()) {
+            case Windows: return OperatingSystem.WINDOWS;
+            case MacOS: return OperatingSystem.MACOS;
+            case Linux: return OperatingSystem.LINUX;
+            case Android: return OperatingSystem.ANDROID;
+            case iOS: return OperatingSystem.IOS;
+            default: return OperatingSystem.UNKNOWN;
+        }
+    }
+
+    /**
+     * Checks that the value is a single name which cannot escape a directory.
+     */
+    private static boolean isSimpleName(String value) {
+        if (value == null || value.isEmpty() || value.equals(".") || value.equals("..")
+                || value.indexOf('/') >= 0 || value.indexOf('\\') >= 0 || value.indexOf(':') >= 0) {
+            return false;
+        }
+        try {
+            return !Paths.get(value).isAbsolute();
+        } catch (IllegalArgumentException malformed) {
+            return false;
+        }
+    }
+
+
+    public static synchronized File[] getJarsWithNatives() {
         HashSet<File> jarFiles = new HashSet<>();
         for (Map.Entry<NativeLibrary.Key, NativeLibrary> lib : nativeLibraryMap.entrySet()) {
             File jarFile = getJarForNativeLibrary(lib.getValue().getPlatform(), lib.getValue().getName());
@@ -381,7 +365,7 @@ public final class NativeLibraryLoader {
         return jarFiles.toArray(new File[0]);
     }
     
-    public static void extractNativeLibraries(Platform platform, File targetDir) throws IOException {
+    public static synchronized void extractNativeLibraries(Platform platform, File targetDir) throws IOException {
         for (Map.Entry<NativeLibrary.Key, NativeLibrary> lib : nativeLibraryMap.entrySet()) {
             if (lib.getValue().getPlatform() == platform) {
                 if (!targetDir.exists()) {
@@ -417,8 +401,8 @@ public final class NativeLibraryLoader {
         }
         return sb.toString();
     }
-    
-    public static File getJarForNativeLibrary(Platform platform, String name) {
+
+    public static synchronized File getJarForNativeLibrary(Platform platform, String name) {
         NativeLibrary library = nativeLibraryMap.get(new NativeLibrary.Key(name, platform));
         if (library == null) {
             return null;
@@ -436,9 +420,9 @@ public final class NativeLibraryLoader {
             fileNameInJar = pathInJar;
         }
         
-        URL url = Thread.currentThread().getContextClassLoader().getResource(pathInJar);
+        URL url = Resources.getResource(pathInJar);
         if (url == null) {
-            url = Thread.currentThread().getContextClassLoader().getResource(fileNameInJar);
+            url = Resources.getResource(fileNameInJar);
         }
         
         if (url == null) {
@@ -455,7 +439,7 @@ public final class NativeLibraryLoader {
         }
     }
     
-    public static void extractNativeLibrary(Platform platform, String name, File targetDir) throws IOException {
+    public static synchronized void extractNativeLibrary(Platform platform, String name, File targetDir) throws IOException {
         NativeLibrary library = nativeLibraryMap.get(new NativeLibrary.Key(name, platform));
         if (library == null) {
             return;
@@ -466,64 +450,35 @@ public final class NativeLibraryLoader {
             return;
         }
         
-        String fileNameInJar;
-        if (pathInJar.contains("/")) {
-            fileNameInJar = pathInJar.substring(pathInJar.lastIndexOf("/") + 1);
-        } else {
-            fileNameInJar = pathInJar;
-        }
-        
-        URL url = Thread.currentThread().getContextClassLoader().getResource(pathInJar);
-        if (url == null) {
-            url = Thread.currentThread().getContextClassLoader().getResource(fileNameInJar);
-        }
-        
+        URL url = Resources.getResource(pathInJar);
         if (url == null) {
             return;
         }
 
-        String loadedAsFileName;
-        if (library.getExtractedAsName() != null) {
-            loadedAsFileName = library.getExtractedAsName();
-        } else {
-            loadedAsFileName = fileNameInJar;
-        }
-        
+        String loadedAsFileName = getLoadedAsFileName(library, pathInJar);
+
         URLConnection conn = url.openConnection();
-        InputStream in = conn.getInputStream();
-        
+
         File targetFile = new File(targetDir, loadedAsFileName);
-        OutputStream out = null;
-        try {
-            out = new FileOutputStream(targetFile);
-            int len;
-            while ((len = in.read(buf)) > 0) {
-                out.write(buf, 0, len);
-            }
-        } finally {
-            if (in != null) {
-                try {
-                    in.close();
-                } catch (IOException ex) {
-                }
-            }
-            if (out != null) {
-                try {
-                    out.close();
-                } catch (IOException ex) {
-                }
-            }
+
+        try (InputStream in = conn.getInputStream()) {
+            Files.copy(in, targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            targetFile.setLastModified(conn.getLastModified());
         }
     }
 
     /**
      * First extracts the native library and then loads it.
      * 
-     * @param name The name of the library to load.
-     * @param isRequired If true and the library fails to load, throw exception. If
-     * false, do nothing if it fails to load.
+     * @param name
+     *            The name of the library to load.
+     * @param isRequired
+     *            If true and the library fails to load, throw exception. If false, do nothing if it fails to
+     *            load.
+     * 
+     * @return The absolute path of the loaded library.
      */
-    public static void loadNativeLibrary(String name, boolean isRequired) {
+    public static synchronized String loadNativeLibrary(String name, boolean isRequired) {
         if (JmeSystem.isLowPermissions()) {
             throw new UnsupportedOperationException("JVM is running under "
                     + "reduced permissions. Cannot load native libraries.");
@@ -544,7 +499,7 @@ public final class NativeLibraryLoader {
                                     " is not available for your OS: {1}",
                             new Object[]{name, platform});
                 }
-                return;
+                return null;
             }
         }
         
@@ -552,143 +507,120 @@ public final class NativeLibraryLoader {
 
         if (pathInJar == null) {
             // This platform does not require the native library to be loaded.
-            return;
-        }
-        
-        final String fileNameInJar;
-
-        if (pathInJar.contains("/")) {
-            fileNameInJar = pathInJar.substring(pathInJar.lastIndexOf("/") + 1);
-        } else {
-            fileNameInJar = pathInJar;
+            return null;
         }
 
-        URL url = Thread.currentThread().getContextClassLoader().getResource(pathInJar);
-        
-        if (url == null) {
-            // Try the root of the classpath as well.
-            url = Thread.currentThread().getContextClassLoader().getResource(fileNameInJar);
-        }
+        String loadedAsFileName = getLoadedAsFileName(library, pathInJar);
 
-        if (url == null) {
-            // Attempt to load it as a system library.
-            String unmappedName = unmapLibraryName(fileNameInJar);
-            try {
-                // XXX: HACK. Vary loading method based on library name.
-                // lwjgl and jinput handle loading by themselves.
-                if (!name.equals("lwjgl") && !name.equals("jinput")) {
-                    // Need to unmap it from library specific parts.
-                    System.loadLibrary(unmappedName);
-                    logger.log(Level.FINE, "Loaded system installed "
-                            + "version of native library: {0}", unmappedName);
-                }
-            } catch (UnsatisfiedLinkError e) {
+        if (isExtractNativeLibraries()) {
+            URL url = Resources.getResource(pathInJar);
+
+            if (url == null) {
                 if (isRequired) {
                     throw new UnsatisfiedLinkError(
-                            "The required native library '" + unmappedName + "'"
-                            + " was not found in the classpath via '" + pathInJar
-                            + "'. Error message: " + e.getMessage());
+                            "The required native library '" + library.getName() + "'"
+                                    + " was not found in the classpath via '" + pathInJar);
                 } else if (logger.isLoggable(Level.FINE)) {
-                    logger.log(Level.FINE, "The optional native library ''{0}''" + 
-                                           " was not found in the classpath via ''{1}''" +
-                                           ". Error message: {2}",
-                                           new Object[]{unmappedName, pathInJar, e.getMessage()});
+                    logger.log(Level.FINE, "The optional native library ''{0}''" +
+                                    " was not found in the classpath via ''{1}''.",
+                            new Object[]{library.getName(), pathInJar});
+                }
+                return null;
+            }
+
+            String loaded = loadedLibraries.get(library);
+            if (loaded != null) {
+                return loaded;
+            }
+            UnsatisfiedLinkError error = new UnsatisfiedLinkError(
+                    "Cannot extract/load native libraries from the configured directory, temp, user cache, or ~/.jme3.");
+            while (extractionCandidates == null || extractionRootIndex < extractionCandidates.size()) {
+                Path target = null;
+                boolean created = false;
+                try {
+                    File directory = getExtractionFolder();
+                    target = directory.toPath().resolve(loadedAsFileName);
+                    try (InputStream in = url.openStream();
+                        OutputStream out = Files.newOutputStream(target,
+                                StandardOpenOption.CREATE_NEW,
+                                StandardOpenOption.WRITE)) {
+                        created = true;
+                        target.toFile().deleteOnExit();
+                        byte[] buffer = new byte[8192];
+                        for (int read; (read = in.read(buffer)) != -1;) {
+                            out.write(buffer, 0, read);
+                        }
+                    }
+                    loaded = target.toAbsolutePath().toString();
+                    library.getLoadFunction().accept(loaded);
+                    loadedLibraries.put(library, loaded);
+                    return loaded;
+
+                } catch (IOException | UnsatisfiedLinkError | SecurityException failure) {
+                    error.addSuppressed(new IOException("Failed to extract/load native library: " + target, failure));
+                    if (target == null) {
+                        break; // getExtractionFolder() has exhausted every root.
+                    }
+                    if (created) {
+                        try {
+                            Files.deleteIfExists(target);
+                        } catch (IOException | SecurityException cleanupFailure) {
+                            failure.addSuppressed(cleanupFailure);
+                        }
+                    }
+                    // Keep successful libraries in the previous directory intact.
+                    extractionFolder = null;
+                    extractionRootIndex++;
                 }
             }
-            
-            return;
+            extractionRootIndex = 0;
+            extractionCandidates = null;
+            if (isRequired) {
+                throw error;
+            }
+            logger.log(Level.FINE, "Optional native library could not be loaded: " + library.getName(), error);
+            return null;
         }
-        
-        // The library has been found and is ready to be extracted.
-        // Determine what filename it should be extracted as.
-        String loadedAsFileName;
-        if (library.getExtractedAsName() != null) {
-            loadedAsFileName = library.getExtractedAsName();
-        } else {
-            // Just use the original filename as it is in the JAR.
-            loadedAsFileName = fileNameInJar;
-        }
-        
-        File extractionDirectory = getExtractionFolder();
-        URLConnection conn;
-        InputStream in;
-        
+
+        File directory;
         try {
-            conn = url.openConnection();
-            in = conn.getInputStream();
-        } catch (IOException ex) {
-            // Maybe put more detail here? Not sure.
-            throw new UncheckedIOException("Failed to open file: '" + url + 
-                                           "'. Error: " + ex, ex);
+            directory = getExtractionFolder();
+        } catch (IllegalStateException missingFolder) {
+            if (isRequired) throw new UnsatisfiedLinkError(missingFolder.getMessage());
+            logger.log(Level.FINE, missingFolder.getMessage());
+            return null;
         }
-        
-        File targetFile = new File(extractionDirectory, loadedAsFileName);
-        OutputStream out = null;
-        try {
-            if (targetFile.exists()) {
-                // OK, compare last modified date of this file to 
-                // file in jar
-                long targetLastModified = targetFile.lastModified();
-                long sourceLastModified = conn.getLastModified();
-
-                // Allow ~1 second range for OSes that only support low precision
-                if (targetLastModified + 1000 > sourceLastModified) {
-                    logger.log(Level.FINE, "Not copying library {0}. " + 
-                                           "Latest already extracted.", 
-                                           loadedAsFileName);
-                    return;
-                }
+        File targetFile = new File(directory, loadedAsFileName);
+        if (!targetFile.isFile()) {
+            if (isRequired) {
+                throw new UnsatisfiedLinkError(
+                        "The required native library '" + library.getName() + "'"
+                                + " was not found at '" + targetFile
+                                + "' and native library extraction is disabled");
+            } else if (logger.isLoggable(Level.FINE)) {
+                logger.log(Level.FINE, "The optional native library ''{0}''" +
+                                " was not found at ''{1}'' and native library extraction is disabled.",
+                        new Object[]{library.getName(), targetFile});
             }
-
-            out = new FileOutputStream(targetFile);
-            int len;
-            while ((len = in.read(buf)) > 0) {
-                out.write(buf, 0, len);
-            }
-            
-            in.close();
-            in = null;
-            out.close();
-            out = null;
-
-            // NOTE: On OSes that support "Date Created" property, 
-            // this will cause the last modified date to be lower than
-            // date created which makes no sense
-            targetFile.setLastModified(conn.getLastModified());
-        } catch (IOException ex) {
-            if (ex.getMessage().contains("used by another process")) {
-                return;
-            } else {
-                throw new UncheckedIOException("Failed to extract native "
-                        + "library to: " + targetFile, ex);
-            }
-        } finally {
-            // XXX: HACK. Vary loading method based on library name.
-            // lwjgl and jinput handle loading by themselves.
-            if (name.equals("lwjgl") || name.equals("lwjgl3")) {
-                System.setProperty("org.lwjgl.librarypath", 
-                                   extractionDirectory.getAbsolutePath());
-            } else if (name.equals("jinput")) {
-                System.setProperty("net.java.games.input.librarypath", 
-                                   extractionDirectory.getAbsolutePath());
-            } else {
-                // all other libraries (openal, bulletjme, custom)
-                // will load directly in here.
-                System.load(targetFile.getAbsolutePath());
-            }
-            
-            if(in != null){
-                try { in.close(); } catch (IOException ex) { }
-            }
-            if(out != null){
-                try { out.close(); } catch (IOException ex) { }
-            }
+            return null;
         }
+
+        library.getLoadFunction().accept(targetFile.getAbsolutePath());
 
         if (logger.isLoggable(Level.FINE)) {
-            logger.log(Level.FINE, "Loaded native library from ''{0}'' into ''{1}''",
-                    new Object[]{url, targetFile});
+            logger.log(Level.FINE, "Loaded native library {0}.", library.getName());
         }
+
+        return targetFile.getAbsolutePath();
     }
-    
+
+    private static String getLoadedAsFileName(NativeLibrary library, String pathInJar) {
+        String filename = library.getExtractedAsName() != null
+                ? library.getExtractedAsName() : Paths.get(pathInJar).getFileName().toString();
+        if (!isSimpleName(filename)) {
+            throw new IllegalArgumentException("Native library extraction requires a file name: " + filename);
+        }
+        return filename;
+    }
+
 }

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2021 jMonkeyEngine
+ * Copyright (c) 2009-2024 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -33,15 +33,18 @@ package com.jme3.renderer;
 
 import com.jme3.material.RenderState;
 import com.jme3.math.ColorRGBA;
+import com.jme3.renderer.opengl.GLFence;
 import com.jme3.scene.Mesh;
 import com.jme3.scene.VertexBuffer;
-import com.jme3.shader.BufferObject;
+import com.jme3.shader.bufferobject.BufferObject;
 import com.jme3.shader.Shader;
 import com.jme3.shader.Shader.ShaderSource;
 import com.jme3.system.AppSettings;
 import com.jme3.texture.FrameBuffer;
 import com.jme3.texture.Image;
+import com.jme3.texture.Image.Format;
 import com.jme3.texture.Texture;
+import com.jme3.texture.TextureImage;
 import com.jme3.util.NativeObject;
 import java.nio.ByteBuffer;
 import java.util.EnumMap;
@@ -90,8 +93,20 @@ public interface Renderer {
     public Statistics getStatistics();
 
     /**
-     * Invalidates the current rendering state. Should be called after
+     * Invalidates the cached rendering state. Should be called after
      * the GL state was changed manually or through an external library.
+     * <p>
+     * The OpenGL renderer also immediately restores the states managed by
+     * {@link RenderState} to OpenGL defaults, selects texture unit zero, and
+     * binds the platform's default framebuffer for reading and drawing with
+     * its configured sRGB write state. Previous external framebuffer bindings
+     * are not preserved. Texture bindings are forgotten and rebound on use.
+     * A main-framebuffer override remains configured, but is not selected or
+     * allocated by this reset; select the intended target with
+     * {@link #setFrameBuffer(FrameBuffer)} before resuming rendering.
+     * <p>
+     * Call this method on the rendering thread with the renderer's graphics
+     * context current.
      */
     public void invalidateState();
 
@@ -273,6 +288,15 @@ public interface Renderer {
      */
     public void setTexture(int unit, Texture tex)
             throws TextureUnitException;
+    
+    /**
+     * Assigns a TextureImage to the specified texture unit.
+     * 
+     * @param unit the index of the texture unit (&ge;0)
+     * @param tex the texture image to assign
+     * @throws TextureUnitException if the texture unit does not exist
+     */
+    public void setTextureImage(int unit, TextureImage tex) throws TextureUnitException;
 
     /**
      * Modifies the given Texture with the given Image.
@@ -306,8 +330,15 @@ public interface Renderer {
      *
      * @param bo the buffer object to upload.
      */
-    public void updateBufferData(BufferObject bo);
+    public void updateShaderStorageBufferObjectData(BufferObject bo);
 
+    /**
+     * Uploads data of the buffer object on the GPU.
+     *
+     * @param bo the buffer object to upload.
+     */
+    public void updateUniformBufferObjectData(BufferObject bo);
+    
     /**
      * Deletes a vertex buffer from the GPU.
      *
@@ -404,13 +435,15 @@ public interface Renderer {
      * <p>As a shorthand, the user can set {@link AppSettings#setGammaCorrection(boolean)} to true
      * to toggle both {@link Renderer#setLinearizeSrgbImages(boolean)} and
      * {@link Renderer#setMainFrameBufferSrgb(boolean)} if the
-     * {@link Caps#Srgb} is supported by the GPU.
+     * {@link Caps#Srgb} and {@link Caps#SrgbWriteControl} capabilities are
+     * supported by the GPU.
      *
      * @param srgb true for sRGB colorspace, false for linear colorspace
      * @throws RendererException If the GPU hardware does not support sRGB.
      *
      * @see FrameBuffer#setSrgb(boolean)
      * @see Caps#Srgb
+     * @see Caps#SrgbWriteControl
      */
     public void setMainFrameBufferSrgb(boolean srgb);
 
@@ -465,9 +498,8 @@ public interface Renderer {
      * Returns the time in nanoseconds elapsed for the task with the given id.
      * Note that the result may not be available right after stopProfiling has been called.
      * You need to check if the result is available with isTaskResultAvailable.
-     * Also note that it's guaranteed that the result will be available on next frame.
-     * If you use getProfilingTime on the next frame you called stopProfiling,
-     * you don't need to check the result availability with isTaskResultAvailable
+     * Availability depends on queued GPU work. Check isTaskResultAvailable before reading
+     * even on later frames; an unconditional read can stall the calling thread.
      *
      * @param taskId the id of the task given by startProfiling.
      * @return the time in nanosecond of the profiling task with the given id.
@@ -481,6 +513,25 @@ public interface Renderer {
      * @return true if the results of the task with the given task id are available.
      */
     public boolean isTaskResultAvailable(int taskId);
+
+    /**
+     * Reports whether the GPU timer clock became discontinuous since the previous check.
+     * On GLES, reading this context-wide flag resets it. Coordinate checks between profiling
+     * clients: check once before starting an interval, poll result availability, then check
+     * again before consuming those results. If true, discard all completed and pending
+     * timings from that interval and start a new interval. Affected values are invalid even
+     * if their results became available before the check.
+     * Desktop OpenGL timer queries do not expose a disjoint flag; an OpenGL renderer returns
+     * false there. GLES renderers use the EXT_disjoint_timer_query disjoint state.
+     * The default implementation returns false for renderers without a disjoint flag;
+     * this does not imply support for GPU timer queries.
+     *
+     * @return true if a GPU timer discontinuity occurred since the previous check
+     * @throws RendererException if GPU timer queries are unsupported by the current context
+     */
+    public default boolean isGpuTimingDisjoint() {
+        return false;
+    }
 
     /**
      * Gets the alpha to coverage state.
@@ -527,4 +578,106 @@ public interface Renderer {
  
     }
     
+    /**
+     * Returns the current FrameBuffer that is being rendered to.
+     * @return the FrameBuffer or null if rendering to the screen.
+     */
+    public FrameBuffer getCurrentFrameBuffer();
+
+    public void setShaderStorageBufferObject(int bindingPoint, BufferObject bufferObject) ;
+    public void setUniformBufferObject(int bindingPoint, BufferObject bufferObject) ;
+
+    public void deleteFence(GLFence fence);
+
+    /**
+     * Registers a NativeObject to be cleaned up by this renderer.
+     */
+    public void registerNativeObject(NativeObject nativeObject);
+
+    public default Format getBestColorTargetFormat(boolean floatingPoint) {
+        return getBestColorTargetFormat(floatingPoint, true, false);
+    }
+
+    /**
+     * Returns the best color target format based on the requested properties and renderer capabilities.
+     *
+     * @param floatingPoint true if a floating point format is required.
+     * @param highPrecision true if high precision (e.g. 16-bit or 32-bit) is preferred over packed formats.
+     * @param withAlpha true if an alpha channel is required.
+     * @return the best matching Image.Format.
+     */
+    public default Format getBestColorTargetFormat(boolean floatingPoint, boolean highPrecision, boolean withAlpha) {
+        return getBestColorTargetFormat(floatingPoint, highPrecision, withAlpha, true);
+    }
+
+    /**
+     * Returns the best color target format based on the requested properties and renderer capabilities.
+     *
+     * @param floatingPoint true if a floating point format is required.
+     * @param highPrecision true if high precision (e.g. 16-bit or 32-bit) is preferred over packed formats.
+     * @param withAlpha true if an alpha channel is required.
+     * @param supportPackedFloat true if packed float formats (e.g. RGB111110F) are allowed.
+     * @return the best matching Image.Format.
+     */
+    public default Format getBestColorTargetFormat(boolean floatingPoint, boolean highPrecision, boolean withAlpha, boolean supportPackedFloat) {
+        if (!floatingPoint) {
+            return Format.RGBA8;
+        }
+
+        if (!highPrecision && !withAlpha) {
+            if (supportPackedFloat && getCaps().contains(Caps.PackedFloatTexture)
+                    && getCaps().contains(Caps.PackedFloatColorBuffer)) {
+                return Format.RGB111110F;
+            }
+        }
+
+        if (withAlpha) {
+            if (getCaps().contains(Caps.HalfFloatTexture)
+                    && getCaps().contains(Caps.HalfFloatColorBufferRGBA)) {
+                return Format.RGBA16F;
+            }
+        } else {
+            if (getCaps().contains(Caps.HalfFloatTexture)
+                    && getCaps().contains(Caps.HalfFloatColorBufferRGB)) {
+                return Format.RGB16F;
+            } else if (getCaps().contains(Caps.HalfFloatTexture)
+                    && getCaps().contains(Caps.HalfFloatColorBufferRGBA)) {
+                return Format.RGBA16F;
+            } else if (supportPackedFloat && getCaps().contains(Caps.PackedFloatTexture)
+                    && getCaps().contains(Caps.PackedFloatColorBuffer)) {
+                return Format.RGB111110F;
+            } 
+        }
+
+        return Format.RGBA8;
+    }
+
+    public default Format getBestDepthTargetFormat() {
+        return getBestDepthTargetFormat(false, false, false);
+    }
+
+    public default Format getBestDepthTargetFormat(boolean floatingPoint, boolean highPrecision, boolean withStencil) {
+        if (withStencil) {
+            if (getCaps().contains(Caps.PackedDepthStencilBuffer)) {
+                return Format.Depth24Stencil8;
+            }
+        } else {
+            if (floatingPoint && getCaps().contains(Caps.FloatDepthBuffer)) {
+                return Format.Depth32F;
+            }
+            if (highPrecision) {
+                if (getCaps().contains(Caps.Depth32)) {
+                    return Format.Depth32;
+                }
+                if (getCaps().contains(Caps.FloatDepthBuffer)) {
+                    return Format.Depth32F;
+                }
+            }
+            if (getCaps().contains(Caps.Depth24)) {
+                return Format.Depth24;
+            }
+        }
+
+        return Format.Depth;
+    }
 }

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2020 jMonkeyEngine
+ * Copyright (c) 2023 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -32,11 +32,16 @@
 package com.jme3.scene.plugins.gltf;
 
 import com.jme3.material.MatParam;
+import com.jme3.material.Material;
 import com.jme3.material.RenderState;
 
 /**
  * @author Markil 3
+ *
+ * @deprecated This will be removed in a future version of the engine. To migrate,
+ * create a custom {@link GltfMaterialFactory} and register it with the {@link GltfLoader}.
  */
+@Deprecated
 public class UnlitMaterialAdapter extends MaterialAdapter {
 
     public UnlitMaterialAdapter() {
@@ -47,6 +52,7 @@ public class UnlitMaterialAdapter extends MaterialAdapter {
         addParamMapping("alphaMode", "alpha");
         addParamMapping("alphaCutoff", "AlphaDiscardThreshold");
         addParamMapping("doubleSided", "doubleSided");
+        addParamMapping("usesVertexColors", "VertexColor");
     }
 
     @Override
@@ -77,5 +83,9 @@ public class UnlitMaterialAdapter extends MaterialAdapter {
             return null;
         }
         return param;
-    }
+    }    
+    
+    @Override
+    protected void initDefaultMatParams(Material material) {}
+    
 }

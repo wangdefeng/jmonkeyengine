@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2020 jMonkeyEngine
+ * Copyright (c) 2009-2023 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -47,10 +47,14 @@ import java.util.Map;
  * It maps each gltf parameter to its matching parameter in the JME material,
  * and allows for some conversion if the JME material model doesn't exactly match the gltf material model
  * Created by Nehon on 08/08/2017.
+ *
+ * @deprecated This will be removed in a future version of the engine. To migrate,
+ * create a custom {@link GltfMaterialFactory} and register it with the {@link GltfLoader}.
  */
+@Deprecated
 public abstract class MaterialAdapter {
 
-    private Map<String, String> paramsMapping = new HashMap<>();
+    private final Map<String, String> paramsMapping = new HashMap<>();
     private Material mat;
     private AssetManager assetManager;
 
@@ -62,6 +66,13 @@ public abstract class MaterialAdapter {
     protected abstract String getMaterialDefPath();
 
     protected abstract MatParam adaptMatParam(MatParam param);
+    
+    /**
+     * Initializes material parameters to their default settings.
+     * 
+     * @param material 
+     */
+    protected abstract void initDefaultMatParams(Material material);
 
     protected void init(AssetManager assetManager) {
         this.assetManager = assetManager;
@@ -75,6 +86,7 @@ public abstract class MaterialAdapter {
     protected Material getMaterial() {
         if (mat == null) {
             mat = new Material(assetManager, getMaterialDefPath());
+            initDefaultMatParams(mat);
         }
         return mat;
     }

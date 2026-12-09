@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2021 jMonkeyEngine
+ * Copyright (c) 2009-2023 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -35,6 +35,7 @@ import com.jme3.asset.ModelKey;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * An optional key to use when loading a glTF file
@@ -51,16 +52,75 @@ import java.util.Map;
  */
 public class GltfModelKey extends ModelKey {
 
+    /**
+     * Enables or disables the legacy material adapter system.
+     * This should only be used in older projects for backward compatibility.
+     */
+    private boolean materialAdaptersEnabled = false;
+
+    @Deprecated
     private Map<String, MaterialAdapter> materialAdapters = new HashMap<>();
+
     private static Map<String, ExtensionLoader> extensionLoaders = new HashMap<>();
-    private ExtrasLoader extrasLoader;
     private boolean keepSkeletonPose = false;
+    private ExtrasLoader extrasLoader;
+
+    /**
+     * The flag indicating whether the loader should perform stricter consistency checks of the supported glTF
+     * extensions.
+     * 
+     * When this is <code>true</code>, then the loader will cause an <code>AssetLoadException</code> when it
+     * encounters an asset that contains an extension in its <code>extensionsRequired</code> declaration that
+     * is not supported.
+     */
+    private boolean strictExtensionCheck = true;
 
     public GltfModelKey(String name) {
         super(name);
     }
 
     public GltfModelKey() {
+    }
+    
+    /**
+     * Set whether the loader should perform stricter consistency checks of the supported glTF extensions.
+     * 
+     * When this is <code>true</code> (the default), the loader will cause an <code>AssetLoadException</code> when it
+     * encounters an asset that contains an extension in its <code>extensionsRequired</code> declaration that
+     * is not supported. When <code>false</code>, it will only log a SEVERE message.
+     * 
+     * @param strict
+     *            The flag
+     */
+    public void setStrict(boolean strict) {
+        this.strictExtensionCheck = strict;
+    }
+
+    /**
+     * Returns whether the loader should perform stricter consistency checks of the supported glTF extensions.
+     * 
+     * When this is <code>true</code> (the default), the loader will cause an <code>AssetLoadException</code> when it
+     * encounters an asset that contains an extension in its <code>extensionsRequired</code> declaration that
+     * is not supported. When <code>false</code>, it will only log a SEVERE message.
+     * 
+     * @return The flag
+     */
+    public boolean isStrict() {
+        return strictExtensionCheck;
+    }
+
+    public boolean isMaterialAdaptersEnabled() {
+        return materialAdaptersEnabled;
+    }
+
+    /**
+     * Enables or disables the legacy material adapter system.
+     * This should only be used in older projects for backward compatibility.
+     *
+     * @param materialAdaptersEnabled The value to set.
+     */
+    public void setMaterialAdaptersEnabled(boolean materialAdaptersEnabled) {
+        this.materialAdaptersEnabled = materialAdaptersEnabled;
     }
 
     /**
@@ -69,7 +129,11 @@ public class GltfModelKey extends ModelKey {
      *
      * @param gltfMaterialName the name of the gltf material
      * @param adapter          the material adapter
+     *
+     * @deprecated This will be removed in a future version of the engine. To migrate,
+     * create a custom {@link GltfMaterialFactory} and register it with the {@link GltfLoader}.
      */
+    @Deprecated
     public void registerMaterialAdapter(String gltfMaterialName, MaterialAdapter adapter) {
         materialAdapters.put(gltfMaterialName, adapter);
     }
@@ -86,6 +150,7 @@ public class GltfModelKey extends ModelKey {
         extensionLoaders.put(extensionName, loader);
     }
 
+    @Deprecated
     public MaterialAdapter getAdapterForMaterial(String gltfMaterialName) {
         return materialAdapters.get(gltfMaterialName);
     }
@@ -114,4 +179,35 @@ public class GltfModelKey extends ModelKey {
     public void setExtrasLoader(ExtrasLoader extrasLoader) {
         this.extrasLoader = extrasLoader;
     }
+    
+    @Override
+    public boolean equals(Object object) {
+        if (object == null) {
+            return false;
+        }
+        if (getClass() != object.getClass()) {
+            return false;
+        }
+        final GltfModelKey other = (GltfModelKey)object;
+        if (!super.equals(other)) {
+            return false;
+        }
+        if (!Objects.equals(materialAdapters, other.materialAdapters)
+                || !Objects.equals(extrasLoader, other.extrasLoader)) {
+            return false;
+        }
+        return keepSkeletonPose == other.keepSkeletonPose
+                && materialAdaptersEnabled == other.materialAdaptersEnabled;
+    }
+
+    @Override
+    public int hashCode() {
+        int hash = 5;
+        hash = 37 * hash + materialAdapters.hashCode();
+        hash = 37 * hash + Objects.hashCode(extrasLoader);
+        hash = 37 * hash + (keepSkeletonPose ? 1 : 0);
+        hash = 37 * hash + (materialAdaptersEnabled ? 1 : 0);
+        return hash;
+    }
+    
 }

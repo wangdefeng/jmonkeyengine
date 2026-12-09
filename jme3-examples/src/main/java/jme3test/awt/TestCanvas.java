@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2021 jMonkeyEngine
+ * Copyright (c) 2009-2026 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -29,13 +29,14 @@
  * NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
  * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-
 package jme3test.awt;
 
 import com.jme3.app.LegacyApplication;
 import com.jme3.app.SimpleApplication;
 import com.jme3.system.AppSettings;
 import com.jme3.system.JmeCanvasContext;
+import com.jme3.system.JmeSystem;
+import com.jme3.system.Platform;
 import com.jme3.util.JmeFormatter;
 import java.awt.BorderLayout;
 import java.awt.Canvas;
@@ -61,6 +62,7 @@ public class TestCanvas {
     private static Container canvasPanel1, canvasPanel2;
     private static Container currentPanel;
     private static JTabbedPane tabbedPane;
+    private static boolean platformX11 = false;
     private static final String appClass = "jme3test.post.TestRenderToTexture";
 
     private static void createTabs(){
@@ -188,6 +190,10 @@ public class TestCanvas {
                 app.stop();
             }
         });
+
+        if (JmeSystem.getPlatform().getOs() == Platform.Os.Linux) {
+            frame.setTitle("Test - Platform " + (platformX11 ? "X11" : "XWayland"));
+        }
     }
 
     private static void createFrame(){
@@ -207,6 +213,11 @@ public class TestCanvas {
     @SuppressWarnings("unchecked")
     public static void createCanvas(String appClass){
         AppSettings settings = new AppSettings(true);
+
+        // Note: Only for Linux and Wayland platforms, select the
+        // XWayland or x11 platform (if possible).
+        settings.setX11PlatformPreferred(platformX11);
+        settings.setRenderer(AppSettings.LWJGL_OPENGL32);
         settings.setWidth(640);
         settings.setHeight(480);
 

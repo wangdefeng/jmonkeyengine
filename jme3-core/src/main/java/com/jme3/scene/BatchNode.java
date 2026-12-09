@@ -31,15 +31,6 @@
  */
 package com.jme3.scene;
 
-import java.nio.Buffer;
-import java.nio.FloatBuffer;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.logging.Level;
-import java.util.logging.Logger;
-
 import com.jme3.collision.Collidable;
 import com.jme3.collision.CollisionResults;
 import com.jme3.material.Material;
@@ -50,6 +41,14 @@ import com.jme3.util.SafeArrayList;
 import com.jme3.util.TempVars;
 import com.jme3.util.clone.Cloner;
 import com.jme3.util.clone.JmeCloneable;
+import java.nio.Buffer;
+import java.nio.FloatBuffer;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * BatchNode holds geometries that are a batched version of all the geometries that are in its sub scenegraph.
@@ -188,6 +187,11 @@ public class BatchNode extends GeometryGroupNode {
         Map<Material, List<Geometry>> matMap = new HashMap<>();
         int nbGeoms = 0;
 
+        // Recalculate the maxVertCount during gatherGeometries() so it's always
+        // accurate.  Keep track of what it used to be so we know if temp arrays need
+        // to be reallocated.
+        int oldMaxVertCount = maxVertCount;
+        maxVertCount = 0;
         gatherGeometries(matMap, this, needsFullRebatch);
         if (needsFullRebatch) {
             for (Batch batch : batches.getArray()) {
@@ -195,10 +199,6 @@ public class BatchNode extends GeometryGroupNode {
             }
             batches.clear();
             batchesByGeom.clear();
-        }
-        //only reset maxVertCount if there is something new to batch
-        if (matMap.size() > 0) {
-            maxVertCount = 0;
         }
 
         for (Map.Entry<Material, List<Geometry>> entry : matMap.entrySet()) {
@@ -208,9 +208,11 @@ public class BatchNode extends GeometryGroupNode {
             nbGeoms += list.size();
             String batchName = name + "-batch" + batches.size();
             Batch batch;
+            boolean newBatch = true;
             if (!needsFullRebatch) {
                 batch = findBatchByMaterial(material);
                 if (batch != null) {
+                    newBatch = false;
                     list.add(0, batch.geometry);
                     batchName = batch.geometry.getName();
                     batch.geometry.removeFromParent();
@@ -233,7 +235,9 @@ public class BatchNode extends GeometryGroupNode {
             batch.geometry.setMesh(m);
             batch.geometry.getMesh().updateCounts();
             batch.geometry.updateModelBound();
-            batches.add(batch);
+            if (newBatch) {
+                batches.add(batch);
+            }
         }
         if (batches.size() > 0) {
             needsFullRebatch = false;
@@ -244,15 +248,9 @@ public class BatchNode extends GeometryGroupNode {
             logger.log(Level.FINE, "Batched {0} geometries in {1} batches.", new Object[]{nbGeoms, batches.size()});
         }
 
-        //init the temp arrays if something has been batched only.
-        if (matMap.size() > 0) {
-            //TODO these arrays should be allocated by chunk instead to avoid recreating them each time the batch is changed.
-            //init temp float arrays
-            tmpFloat = new float[maxVertCount * 3];
-            tmpFloatN = new float[maxVertCount * 3];
-            if (useTangents) {
-                tmpFloatT = new float[maxVertCount * 4];
-            }
+        //init the temp arrays if the size has changed
+        if (oldMaxVertCount != maxVertCount) {
+            initTempFloatArrays();
         }
     }
 
@@ -291,6 +289,13 @@ public class BatchNode extends GeometryGroupNode {
 
             if (!isBatch(n) && n.getBatchHint() != BatchHint.Never) {
                 Geometry g = (Geometry) n;
+
+                // Need to recalculate the max vert count whether we are rebatching this
+                // particular geometry or not.
+                if (maxVertCount < g.getVertexCount()) {
+                    maxVertCount = g.getVertexCount();
+                }
+
                 if (!g.isGrouped() || rebatch) {
                     if (g.getMaterial() == null) {
                         throw new IllegalStateException("No material is set for Geometry: " + g.getName() + " please set a material before batching");
@@ -387,16 +392,12 @@ public class BatchNode extends GeometryGroupNode {
         int maxWeights = -1;
 
         Mesh.Mode mode = null;
-        float lineWidth = 1f;
         for (Geometry geom : geometries) {
             totalVerts += geom.getVertexCount();
             totalTris += geom.getTriangleCount();
             totalLodLevels = Math.min(totalLodLevels, geom.getMesh().getNumLodLevels());
-            if (maxVertCount < geom.getVertexCount()) {
-                maxVertCount = geom.getVertexCount();
-            }
+
             Mesh.Mode listMode;
-            //float listLineWidth = 1f;
             int components;
             switch (geom.getMesh().getMode()) {
                 case Points:
@@ -617,24 +618,21 @@ public class BatchNode extends GeometryGroupNode {
         }
     }
 
-    private void doCopyBuffer(FloatBuffer inBuf, int offset, FloatBuffer outBuf, int componentSize) {
-        TempVars vars = TempVars.get();
-        Vector3f pos = vars.vect1;
-
-        // offset is given in element units
-        // convert to be in component units
-        offset *= componentSize;
-
-        for (int i = 0; i < inBuf.limit() / componentSize; i++) {
-            pos.x = inBuf.get(i * componentSize);
-            pos.y = inBuf.get(i * componentSize + 1);
-            pos.z = inBuf.get(i * componentSize + 2);
-
-            outBuf.put(offset + i * componentSize, pos.x);
-            outBuf.put(offset + i * componentSize + 1, pos.y);
-            outBuf.put(offset + i * componentSize + 2, pos.z);
+    private void initTempFloatArrays() {
+        //TODO these arrays should be allocated by chunk instead to avoid recreating them each time the batch is changed.
+        tmpFloat = new float[maxVertCount * 3];
+        tmpFloatN = new float[maxVertCount * 3];
+        if (useTangents) {
+            tmpFloatT = new float[maxVertCount * 4];
         }
-        vars.release();
+    }
+
+    private void doCopyBuffer(FloatBuffer inBuf, int offset, FloatBuffer outBuf, int componentSize) {
+        // Offset is given in vertices, while buffer indices are components.
+        offset *= componentSize;
+        for (int i = 0; i < inBuf.limit(); i++) {
+            outBuf.put(offset + i, inBuf.get(i));
+        }
     }
 
     protected class Batch implements JmeCloneable {

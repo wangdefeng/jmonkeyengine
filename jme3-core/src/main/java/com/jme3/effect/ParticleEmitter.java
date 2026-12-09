@@ -77,7 +77,7 @@ import com.jme3.util.clone.JmeCloneable;
 public class ParticleEmitter extends Geometry {
 
     private boolean enabled = true;
-    private static final EmitterShape DEFAULT_SHAPE = new EmitterPointShape(Vector3f.ZERO);
+    private static final EmitterShape DEFAULT_SHAPE = new EmitterPointShape(Vector3f.ZERO.clone());
     private static final ParticleInfluencer DEFAULT_INFLUENCER = new DefaultParticleInfluencer();
     private ParticleEmitterControl control;
     private EmitterShape shape = DEFAULT_SHAPE;
@@ -187,6 +187,7 @@ public class ParticleEmitter extends Geometry {
      *  The old clone() method that did not use the new Cloner utility.
      */
     @Override
+    @Deprecated
     public ParticleEmitter oldClone(boolean cloneMaterial) {
         ParticleEmitter clone = (ParticleEmitter) super.clone(cloneMaterial);
         clone.shape = shape.deepClone();
@@ -475,8 +476,10 @@ public class ParticleEmitter extends Geometry {
     public void setFaceNormal(Vector3f faceNormal) {
         if (faceNormal == null || !Vector3f.isValidVector(faceNormal)) {
             this.faceNormal.set(Vector3f.NAN);
+        } else if (this.faceNormal == null) {
+            this.faceNormal = faceNormal.clone();
         } else {
-            this.faceNormal = faceNormal;
+            this.faceNormal.set(faceNormal);
         }
     }
 
@@ -1124,7 +1127,7 @@ public class ParticleEmitter extends Geometry {
         lastPos.set(getWorldTranslation());
 
         //This check avoids a NaN bounds when all the particles are dead during the first update.
-        if (!min.equals(Vector3f.POSITIVE_INFINITY) && !max.equals(Vector3f.NEGATIVE_INFINITY)) {
+        if (Vector3f.isValidVector(min) && Vector3f.isValidVector(max)) {
             BoundingBox bbox = (BoundingBox) this.getMesh().getBound();
             bbox.setMinMax(min, max);
             this.setBoundRefresh();

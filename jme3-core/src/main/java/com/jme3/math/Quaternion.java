@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2022 jMonkeyEngine
+ * Copyright (c) 2009-2023 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -356,8 +356,10 @@ public final class Quaternion implements Savable, Cloneable, java.io.Serializabl
     }
 
     /**
-     * Sets the quaternion from the specified rotation matrix. Does not verify
-     * that the argument is a valid rotation matrix.
+     * Sets the quaternion from the specified rotation matrix.
+     *
+     * <p>Does not verify that the argument is a valid rotation matrix.
+     * Positive scaling is compensated for, but not reflection or shear.
      *
      * @param matrix the input matrix (not null, unaffected)
      * @return the (modified) current instance (for chaining)
@@ -369,7 +371,9 @@ public final class Quaternion implements Savable, Cloneable, java.io.Serializabl
 
     /**
      * Sets the quaternion from a rotation matrix with the specified elements.
-     * Does not verify that the arguments form a valid rotation matrix.
+     *
+     * <p>Does not verify that the arguments form a valid rotation matrix.
+     * Positive scaling is compensated for, but not reflection or shear.
      *
      * @param m00 the matrix element in row 0, column 0
      * @param m01 the matrix element in row 0, column 1
@@ -385,7 +389,7 @@ public final class Quaternion implements Savable, Cloneable, java.io.Serializabl
     public Quaternion fromRotationMatrix(float m00, float m01, float m02,
             float m10, float m11, float m12, float m20, float m21, float m22) {
         // first normalize the forward (F), up (U) and side (S) vectors of the rotation matrix
-        // so that the scale does not affect the rotation
+        // so that positive scaling does not affect the rotation
         float lengthSquared = m00 * m00 + m10 * m10 + m20 * m20;
         if (lengthSquared != 1f && lengthSquared != 0f) {
             lengthSquared = 1.0f / FastMath.sqrt(lengthSquared);
@@ -564,7 +568,7 @@ public final class Quaternion implements Savable, Cloneable, java.io.Serializabl
      * current instance is unaffected.
      *
      * <p>Note: preserves the translation and scaling components of
-     * {@code result}.
+     * {@code result} unless {@code result} includes reflection.
      *
      * <p>Note: the result is created from a normalized version of the current
      * instance.
@@ -651,7 +655,7 @@ public final class Quaternion implements Savable, Cloneable, java.io.Serializabl
 
         float norm = norm();
         if (norm != 1.0f) {
-            norm = FastMath.invSqrt(norm);
+            norm = 1.0f / norm;
         }
 
         float xx = x * x * norm;
@@ -1013,6 +1017,9 @@ public final class Quaternion implements Savable, Cloneable, java.io.Serializabl
     /**
      * Applies the rotation represented by the argument to the current instance.
      *
+     * <p>Does not verify that {@code matrix} is a valid rotation matrix.
+     * Positive scaling is compensated for, but not reflection or shear.
+     *
      * @param matrix the rotation matrix to apply (not null, unaffected)
      */
     public void apply(Matrix3f matrix) {
@@ -1095,6 +1102,10 @@ public final class Quaternion implements Savable, Cloneable, java.io.Serializabl
      * Rotates the argument vector and returns the result as a new vector. The
      * current instance is unaffected.
      *
+     * <p>The quaternion is assumed to be normalized (norm=1). No error checking
+     * is performed; the caller must ensure that the norm is approximately equal
+     * to 1.
+     *
      * <p>Despite the name, the result differs from the mathematical definition
      * of vector-quaternion multiplication.
      *
@@ -1108,6 +1119,10 @@ public final class Quaternion implements Savable, Cloneable, java.io.Serializabl
     /**
      * Rotates the argument vector. Despite the name, the current instance is
      * unaffected.
+     *
+     * <p>The quaternion is assumed to be normalized (norm=1). No error checking
+     * is performed; the caller must ensure that the norm is approximately equal
+     * to 1.
      *
      * <p>Despite the name, the result differs from the mathematical definition
      * of vector-quaternion multiplication.
@@ -1176,6 +1191,10 @@ public final class Quaternion implements Savable, Cloneable, java.io.Serializabl
     /**
      * Rotates a specified vector and returns the result in another vector. The
      * current instance is unaffected.
+     *
+     * <p>The quaternion is assumed to be normalized (norm=1). No error checking
+     * is performed; the caller must ensure that the norm is approximately equal
+     * to 1.
      *
      * <p>It is safe for {@code v} and {@code store} to be the same object.
      *
@@ -1294,11 +1313,29 @@ public final class Quaternion implements Savable, Cloneable, java.io.Serializabl
      * @return a new Quaternion or null
      */
     public Quaternion inverse() {
+        return inverse(null);
+    }
+
+    /**
+     * Calculates the multiplicative inverse and stores it in the specified
+     * quaternion. For a quaternion with norm=0, null is returned.
+     *
+     * <p>
+     * Unless {@code store} is the current instance, the current instance is
+     * unaffected. If {@code store} is the current instance, it will be modified
+     * in-place with its own inverse.
+     *
+     * @param store storage for the result, or null for a new Quaternion
+     * @return either {@code store} or a new Quaternion, or null if the norm is 0
+     */
+    public Quaternion inverse(Quaternion store) {
         float norm = norm();
-        if (norm > 0.0) {
+        if (norm > 0.0f) {
             float invNorm = 1.0f / norm;
-            return new Quaternion(-x * invNorm, -y * invNorm, -z * invNorm, w
-                    * invNorm);
+            if (store == null) {
+                store = new Quaternion();
+            }
+            return store.set(-x * invNorm, -y * invNorm, -z * invNorm, w * invNorm);
         }
         // return an invalid result to flag the error
         return null;
@@ -1588,5 +1625,28 @@ public final class Quaternion implements Savable, Cloneable, java.io.Serializabl
         } catch (CloneNotSupportedException e) {
             throw new AssertionError(); // can not happen
         }
+    }
+
+    /**
+     * Tests whether the argument is a valid quaternion, returning false if it's
+     * null or if any component is NaN or infinite.
+     *
+     * @param quaternion the quaternion to test (unaffected)
+     * @return true if non-null and finite, otherwise false
+     */
+    public static boolean isValidQuaternion(Quaternion quaternion) {
+        if (quaternion == null) {
+            return false;
+        }
+        if (Float.isNaN(quaternion.x)
+                || Float.isNaN(quaternion.y)
+                || Float.isNaN(quaternion.z)
+                || Float.isNaN(quaternion.w)) {
+            return false;
+        }
+        return !Float.isInfinite(quaternion.x)
+                && !Float.isInfinite(quaternion.y)
+                && !Float.isInfinite(quaternion.z)
+                && !Float.isInfinite(quaternion.w);
     }
 }

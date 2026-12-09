@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2021 jMonkeyEngine
+ * Copyright (c) 2009-2025 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -40,9 +40,10 @@ import java.util.Random;
  * @author Various
  * @version $Id: FastMath.java,v 1.45 2007/08/26 08:44:20 irrisor Exp $
  */
-final public class FastMath {
-    private FastMath() {
-    }
+public final class FastMath {
+
+    private FastMath() {}
+
     /**
      * A "close to zero" double epsilon value for use
      */
@@ -489,10 +490,8 @@ final public class FastMath {
             if (fValue < 1.0f) {
                 return (float) Math.acos(fValue);
             }
-
             return 0.0f;
         }
-
         return PI;
     }
 
@@ -511,10 +510,8 @@ final public class FastMath {
             if (fValue < 1.0f) {
                 return (float) Math.asin(fValue);
             }
-
             return HALF_PI;
         }
-
         return -HALF_PI;
     }
 
@@ -593,10 +590,7 @@ final public class FastMath {
      * @see java.lang.Math#abs(float)
      */
     public static float abs(float fValue) {
-        if (fValue < 0) {
-            return -fValue;
-        }
-        return fValue;
+        return Math.abs(fValue);
     }
 
     /**
@@ -844,33 +838,109 @@ final public class FastMath {
     }
 
     /**
-     * Returns a random float between 0 and 1.
+     * Generates a pseudorandom {@code float} in the range [0.0, 1.0).
      *
-     * @return a random float between 0 (inclusive) and 1 (exclusive)
+     * @return A random {@code float} value.
      */
     public static float nextRandomFloat() {
         return rand.nextFloat();
     }
 
     /**
-     * Returns a random integer between min and max.
+     * Generates a pseudorandom {@code float} in the range [min, max)
      *
-     * @param min the desired minimum value
-     * @param max the desired maximum value
-     * @return a random int between min (inclusive) and max (inclusive)
+     * @param min The lower bound (inclusive).
+     * @param max The upper bound (exclusive).
+     * @return A random {@code float} value within the specified range.
+     */
+    public static float nextRandomFloat(float min, float max) {
+        return min + (max - min) * nextRandomFloat();
+    }
+
+    /**
+     * Generates a pseudorandom, uniformly-distributed {@code int} value.
+     *
+     * @return The next pseudorandom {@code int} value.
+     */
+    public static int nextRandomInt() {
+        return rand.nextInt();
+    }
+
+    /**
+     * Generates a pseudorandom {@code int} in the range [min, max] (inclusive).
+     *
+     * @param min The lower bound (inclusive).
+     * @param max The upper bound (inclusive).
+     * @return A random {@code int} value within the specified range.
      */
     public static int nextRandomInt(int min, int max) {
         return (int) (nextRandomFloat() * (max - min + 1)) + min;
     }
 
     /**
-     * Choose a pseudo-random, uniformly-distributed integer value from
-     * the shared generator.
+     * Returns a random point on the surface of a sphere with radius 1.0
      *
-     * @return the next integer value
+     * @return A new {@link Vector3f} representing a random point on the surface of the unit sphere.
      */
-    public static int nextRandomInt() {
-        return rand.nextInt();
+    public static Vector3f onUnitSphere() {
+
+        float u = nextRandomFloat();
+        float v = nextRandomFloat();
+
+        // azimuthal angle: The angle between x-axis in radians [0, 2PI]
+        float theta = FastMath.TWO_PI * u;
+        // polar angle: The angle between z-axis in radians [0, PI]
+        float phi = (float) Math.acos(2f * v - 1f);
+
+        float cosPolar = FastMath.cos(phi);
+        float sinPolar = FastMath.sin(phi);
+        float cosAzim = FastMath.cos(theta);
+        float sinAzim = FastMath.sin(theta);
+
+        return new Vector3f(cosAzim * sinPolar, sinAzim * sinPolar, cosPolar);
+    }
+
+    /**
+     * Returns a random point inside or on a sphere with radius 1.0
+     * This method uses spherical coordinates combined with a cubed-root radius.
+     *
+     * @return A new {@link Vector3f} representing a random point within the unit sphere.
+     */
+    public static Vector3f insideUnitSphere() {
+        float u = nextRandomFloat();
+        // Azimuthal angle [0, 2PI]
+        float theta = FastMath.TWO_PI * nextRandomFloat();
+        // Polar angle [0, PI] for uniform surface distribution
+        float phi = FastMath.acos(2f * nextRandomFloat() - 1f);
+
+        // For uniform distribution within the volume, radius R should be such that R^3 is uniformly distributed.
+        // So, R = cbrt(random_uniform_0_to_1)
+        float radius = (float) Math.cbrt(u);
+
+        float sinPhi = FastMath.sin(phi);
+        float x = radius * sinPhi * FastMath.cos(theta);
+        float y = radius * sinPhi * FastMath.sin(theta);
+        float z = radius * FastMath.cos(phi);
+
+        return new Vector3f(x, y, z);
+    }
+
+    /**
+     * Returns a random point inside or on a circle with radius 1.0.
+     * This method uses polar coordinates combined with a square-root radius.
+     *
+     * @return A new {@link Vector2f} representing a random point within the unit circle.
+     */
+    public static Vector2f insideUnitCircle() {
+        // Angle [0, 2PI]
+        float angle = FastMath.TWO_PI * nextRandomFloat();
+        // For uniform distribution, R^2 is uniform
+        float radius = FastMath.sqrt(nextRandomFloat());
+
+        float x = radius * FastMath.cos(angle);
+        float y = radius * FastMath.sin(angle);
+
+        return new Vector2f(x, y);
     }
 
     /**
@@ -883,8 +953,7 @@ final public class FastMath {
      * @param store storage for the result (modified if not null)
      * @return the Cartesian coordinates (either store or a new vector)
      */
-    public static Vector3f sphericalToCartesian(Vector3f sphereCoords,
-            Vector3f store) {
+    public static Vector3f sphericalToCartesian(Vector3f sphereCoords, Vector3f store) {
         if (store == null) {
             store = new Vector3f();
         }
@@ -906,8 +975,7 @@ final public class FastMath {
      * @return the Cartesian coordinates: x=distance from origin, y=longitude in
      * radians, z=latitude in radians (either store or a new vector)
      */
-    public static Vector3f cartesianToSpherical(Vector3f cartCoords,
-            Vector3f store) {
+    public static Vector3f cartesianToSpherical(Vector3f cartCoords, Vector3f store) {
         if (store == null) {
             store = new Vector3f();
         }
@@ -936,8 +1004,7 @@ final public class FastMath {
      * @param store storage for the result (modified if not null)
      * @return the Cartesian coordinates (either store or a new vector)
      */
-    public static Vector3f sphericalToCartesianZ(Vector3f sphereCoords,
-            Vector3f store) {
+    public static Vector3f sphericalToCartesianZ(Vector3f sphereCoords, Vector3f store) {
         if (store == null) {
             store = new Vector3f();
         }
@@ -959,8 +1026,7 @@ final public class FastMath {
      * @return the Cartesian coordinates: x=distance from origin, y=latitude in
      * radians, z=longitude in radians (either store or a new vector)
      */
-    public static Vector3f cartesianZToSpherical(Vector3f cartCoords,
-            Vector3f store) {
+    public static Vector3f cartesianZToSpherical(Vector3f cartCoords, Vector3f store) {
         if (store == null) {
             store = new Vector3f();
         }
@@ -982,12 +1048,9 @@ final public class FastMath {
     /**
      * Takes a value and expresses it in terms of min to max.
      *
-     * @param val -
-     *            the angle to normalize (in radians)
-     * @param min
-     *            the lower limit of the range
-     * @param max
-     *            the upper limit of the range
+     * @param val the angle to normalize (in radians)
+     * @param min the lower limit of the range
+     * @param max the upper limit of the range
      * @return the normalized angle (also in radians)
      */
     public static float normalize(float val, float min, float max) {
@@ -1061,67 +1124,72 @@ final public class FastMath {
     }
 
     /**
-     * Converts a single precision (32 bit) floating point value
-     * into half precision (16 bit).
+     * Decodes an IEEE 754 binary16 value into single precision. Subnormal values,
+     * signed zeros, infinities and NaNs retain their numerical classification.
      *
-     * <p>Source: <a href="ftp://www.fox-toolkit.org/pub/fasthalffloatconversion.pdf">
-     * ftp://www.fox-toolkit.org/pub/fasthalffloatconversion.pdf</a>
-     *
-     * @param half The half floating point value as a short.
-     * @return floating point value of the half.
+     * @param half the binary16 bits, encoded in a short
+     * @return the decoded value
      */
     public static float convertHalfToFloat(short half) {
-        switch ((int) half) {
-            case 0x0000:
-                return 0f;
-            case 0x8000:
-                return -0f;
-            case 0x7c00:
-                return Float.POSITIVE_INFINITY;
-            case 0xfc00:
-                return Float.NEGATIVE_INFINITY;
-            // TODO: Support for NaN?
-            default:
-                return Float.intBitsToFloat(((half & 0x8000) << 16)
-                        | (((half & 0x7c00) + 0x1C000) << 13)
-                        | ((half & 0x03FF) << 13));
+        int bits = half & 0xffff;
+        int sign = (bits & 0x8000) << 16;
+        int exponent = (bits >>> 10) & 0x1f;
+        int fraction = bits & 0x03ff;
+        if (exponent == 0) {
+            if (fraction == 0) {
+                return Float.intBitsToFloat(sign);
+            }
+            // Every binary16 subnormal is an exact integer multiple of 2^-24.
+            float value = Math.scalb((float) fraction, -24);
+            return sign == 0 ? value : -value;
         }
+        int floatExponent = exponent == 0x1f ? 0xff : exponent + 112;
+        return Float.intBitsToFloat(sign | (floatExponent << 23) | (fraction << 13));
     }
 
     /**
-     * Convert a single-precision (32-bit) floating-point value
-     * to half precision.
+     * Converts single precision to binary16 using round-to-nearest, ties-to-even.
+     * Signed zeros and infinities are preserved; finite overflow saturates to the
+     * largest finite value, retaining the historical overflow policy.
      *
      * @param flt the input value (not a NaN)
-     * @return a near-equivalent value in half precision
+     * @return the binary16 bits, encoded in a short
      * @throws UnsupportedOperationException if flt is a NaN
      */
     public static short convertFloatToHalf(float flt) {
         if (Float.isNaN(flt)) {
             throw new UnsupportedOperationException("NaN to half conversion not supported!");
-        } else if (flt == Float.POSITIVE_INFINITY) {
-            return (short) 0x7c00;
-        } else if (flt == Float.NEGATIVE_INFINITY) {
-            return (short) 0xfc00;
-        } else if (flt == 0f) {
-            return (short) 0x0000;
-        } else if (flt == -0f) {
-            return (short) 0x8000;
-        } else if (flt > 65504f) {
-            // max value supported by half float
-            return 0x7bff;
-        } else if (flt < -65504f) {
-            return (short) (0x7bff | 0x8000);
-        } else if (flt > 0f && flt < 3.054738E-5f) {
-            return 0x0001;
-        } else if (flt < 0f && flt > -3.054738E-5f) {
-            return (short) 0x8001;
         }
-
-        int f = Float.floatToIntBits(flt);
-        return (short) (((f >> 16) & 0x8000)
-                | ((((f & 0x7f800000) - 0x38000000) >> 13) & 0x7c00)
-                | ((f >> 13) & 0x03ff));
+        int bits = Float.floatToRawIntBits(flt);
+        int sign = (bits >>> 16) & 0x8000;
+        int magnitude = bits & 0x7fffffff;
+        if (magnitude == 0x7f800000) {
+            return (short) (sign | 0x7c00);
+        }
+        if (Math.abs(flt) > 65504f) {
+            return (short) (sign | 0x7bff);
+        }
+        int exponent = (magnitude >>> 23) - 127 + 15;
+        int fraction = magnitude & 0x007fffff;
+        if (exponent >= 1) {
+            // The low 13 bits are discarded. Adding half minus one plus the
+            // retained low bit rounds exactly halfway cases to an even result.
+            int rounded = fraction + 0x0fff + ((fraction >>> 13) & 1);
+            return (short) (sign | ((exponent << 10) + (rounded >>> 13)));
+        }
+        if (exponent < -10) {
+            return (short) sign;
+        }
+        int significand = fraction | 0x00800000;
+        int shift = 14 - exponent;
+        int retained = significand >>> shift;
+        int discarded = significand & ((1 << shift) - 1);
+        int midpoint = 1 << (shift - 1);
+        if (discarded > midpoint || (discarded == midpoint && (retained & 1) != 0)) {
+            retained++;
+        }
+        // A carry of 0x400 naturally becomes the smallest normal binary16 value.
+        return (short) (sign | retained);
     }
 
     /**
@@ -1135,4 +1203,46 @@ final public class FastMath {
     public static float unInterpolateLinear(float value, float min, float max) {
         return (value - min) / (max - min);
     }
+
+    /**
+     * Align n to a multiple of p, where p must be a power of two.
+     * This is an optimized version that uses bitwise operations.
+     * 
+     * @param n the value to align
+     * @param p the alignment value (must be a power of two)
+     * @return the smallest value greater than or equal to n that is a multiple of p
+     * @throws IllegalArgumentException if p is not a power of two
+     */
+    public static int alignToPowerOfTwo(int n, int p) {
+        if (!isPowerOfTwo(p)) {
+            throw new IllegalArgumentException("p must be a power of two, got: " + p);
+        }
+        return ((n - 1) | (p - 1)) + 1;
+    }
+
+    /**
+     * Round n up to the nearest multiple of p.
+     * This works for any positive integer p.
+     * 
+     * @param n the value to round
+     * @param p the multiple (must be positive)
+     * @return the smallest value greater than or equal to n that is a multiple of p
+     * @throws IllegalArgumentException if p is not positive
+     */
+    public static int toMultipleOf(int n, int p) {
+        if (p <= 0) {
+            throw new IllegalArgumentException("p must be positive, got: " + p);
+        }
+        // For powers of two, use the optimized version
+        if (isPowerOfTwo(p)) {
+            return ((n - 1) | (p - 1)) + 1;
+        }
+        // Generic implementation for any positive integer
+        int remainder = n % p;
+        if (remainder == 0) {
+            return n;
+        }
+        return n + (p - remainder);
+    }
+
 }

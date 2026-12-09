@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2022 jMonkeyEngine
+ * Copyright (c) 2009-2023 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -276,7 +276,15 @@ public class InstancedGeometry extends Geometry {
         }
     }
 
+    /**
+     * @deprecated use {@link #updateInstances(com.jme3.renderer.Camera)}
+     */
+    @Deprecated
     public void updateInstances() {
+        updateInstances(cam);
+    }
+
+    public void updateInstances(Camera cam) {
         FloatBuffer fb = (FloatBuffer) transformInstanceData.getData();
         fb.limit(fb.capacity());
         fb.position(0);

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2021 jMonkeyEngine
+ * Copyright (c) 2025 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -40,12 +40,16 @@ import com.jme3.material.MaterialDef;
 import com.jme3.material.RenderState;
 import com.jme3.material.Technique;
 import com.jme3.material.TechniqueDef;
+import com.jme3.math.FastMath;
 import com.jme3.math.Matrix4f;
 import com.jme3.post.SceneProcessor;
 import com.jme3.profile.AppProfiler;
 import com.jme3.profile.AppStep;
-import com.jme3.profile.SpStep;
 import com.jme3.profile.VpStep;
+import com.jme3.renderer.pipeline.DefaultPipelineContext;
+import com.jme3.renderer.pipeline.ForwardPipeline;
+import com.jme3.renderer.pipeline.PipelineContext;
+import com.jme3.renderer.pipeline.RenderPipeline;
 import com.jme3.renderer.queue.GeometryList;
 import com.jme3.renderer.queue.RenderQueue;
 import com.jme3.renderer.queue.RenderQueue.Bucket;
@@ -58,59 +62,200 @@ import com.jme3.scene.VertexBuffer;
 import com.jme3.shader.Shader;
 import com.jme3.shader.UniformBinding;
 import com.jme3.shader.UniformBindingManager;
+import com.jme3.shader.VarType;
 import com.jme3.system.NullRenderer;
 import com.jme3.system.Timer;
+import com.jme3.texture.FrameBuffer;
 import com.jme3.util.SafeArrayList;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedList;
 import java.util.List;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * A high-level rendering interface that is
- * above the Renderer implementation. RenderManager takes care
- * of rendering the scene graphs attached to each viewport and
- * handling SceneProcessors.
- *
- * @see SceneProcessor
- * @see ViewPort
- * @see Spatial
+ * The `RenderManager` is a high-level rendering interface that manages
+ * {@link ViewPort}s, {@link SceneProcessor}s, and the overall rendering pipeline.
+ * It is responsible for orchestrating the rendering of scenes into various
+ * viewports.
  */
 public class RenderManager {
 
     private static final Logger logger = Logger.getLogger(RenderManager.class.getName());
+
+    /**
+     * Number of vec4 fragment uniform vectors consumed per light in g_LightData (lightColor, lightData1,
+     * lightData2/spotDir).
+     */
+    private static final int VEC4_UNIFORMS_PER_LIGHT = 3;
+    /**
+     * Fraction of the total fragment uniform budget reserved for shader parameters other than g_LightData
+     * (material params, transforms, etc.). A value of 4 means one quarter is reserved.
+     */
+    private static final int RESERVED_UNIFORM_FRACTION = 4;
+    /**
+     * Hard upper limit for reserved uniform budget
+     */
+    private static final int RESERVED_UNIFORMS_MAX = 16;
+
     private final Renderer renderer;
     private final UniformBindingManager uniformBindingManager = new UniformBindingManager();
     private final ArrayList<ViewPort> preViewPorts = new ArrayList<>();
     private final ArrayList<ViewPort> viewPorts = new ArrayList<>();
     private final ArrayList<ViewPort> postViewPorts = new ArrayList<>();
+    private final HashMap<Class<? extends PipelineContext>, PipelineContext> contexts = new HashMap<>();
+    private final LinkedList<PipelineContext> usedContexts = new LinkedList<>();
+    private final LinkedList<RenderPipeline<? extends PipelineContext>> usedPipelines = new LinkedList<>();
+    private RenderPipeline<? extends PipelineContext> defaultPipeline = new ForwardPipeline();
     private Camera prevCam = null;
+    private int prevViewportWidth = -1;
+    private int prevViewportHeight = -1;
+    private int defaultFramebufferWidth = -1;
+    private int defaultFramebufferHeight = -1;
     private Material forcedMaterial = null;
     private String forcedTechnique = null;
     private RenderState forcedRenderState = null;
-    private final SafeArrayList<MatParamOverride> forcedOverrides
-            = new SafeArrayList<>(MatParamOverride.class);
-    private int viewX;
-    private int viewY;
-    private int viewWidth;
-    private int viewHeight;
+    private final SafeArrayList<MatParamOverride> forcedOverrides = new SafeArrayList<>(MatParamOverride.class);
+
     private final Matrix4f orthoMatrix = new Matrix4f();
     private final LightList filteredLightList = new LightList(null);
     private boolean handleTranslucentBucket = true;
     private AppProfiler prof;
     private LightFilter lightFilter = new DefaultLightFilter();
-    private TechniqueDef.LightMode preferredLightMode = TechniqueDef.LightMode.MultiPass;
+    private TechniqueDef.LightMode preferredLightMode = TechniqueDef.LightMode.SinglePass;
     private int singlePassLightBatchSize = 1;
+    private int maxSinglePassLightBatchSize = 16;
+    private final MatParamOverride boundDrawBufferId = new MatParamOverride(VarType.Int, "BoundDrawBuffer", 0);
+    private Predicate<Geometry> renderFilter;
 
 
     /**
      * Creates a high-level rendering interface over the
      * low-level rendering interface.
      *
-     * @param renderer (alias created)
+     * @param renderer The low-level renderer implementation.
      */
     public RenderManager(Renderer renderer) {
         this.renderer = renderer;
+        this.forcedOverrides.add(boundDrawBufferId);
+        // register default pipeline context
+        contexts.put(PipelineContext.class, new DefaultPipelineContext());
+        setMaxSinglePassLightBatchSize(maxSinglePassLightBatchSize);
+    }
+
+    /**
+     * Gets the default pipeline used when a ViewPort does not have a
+     * pipeline already assigned to it.
+     *
+     * @return The default {@link RenderPipeline}, which is {@link ForwardPipeline} by default.
+     */
+    public RenderPipeline<? extends PipelineContext> getPipeline() {
+        return defaultPipeline;
+    }
+
+    /**
+     * Sets the default pipeline used when a ViewPort does not have a
+     * pipeline already assigned to it.
+     * <p>
+     * default={@link ForwardPipeline}
+     *
+     * @param pipeline The default rendering pipeline (not null).
+     */
+    public void setPipeline(RenderPipeline<? extends PipelineContext> pipeline) {
+        assert pipeline != null;
+        this.defaultPipeline = pipeline;
+    }
+
+    /**
+     * Gets the default pipeline context registered under
+     * {@link PipelineContext}.
+     *
+     * @return The default {@link PipelineContext}.
+     */
+    public PipelineContext getDefaultContext() {
+        return getContext(PipelineContext.class);
+    }
+
+    /**
+     * Gets the pipeline context registered under the given class type.
+     *
+     * @param type The class type of the context to retrieve.
+     * @param <T>  The type of the {@link PipelineContext}.
+     * @return The registered context instance, or null if not found.
+     */
+    @SuppressWarnings("unchecked")
+    public <T extends PipelineContext> T getContext(Class<T> type) {
+        return (T) contexts.get(type);
+    }
+
+    /**
+     * Gets the pipeline context registered under the class or creates
+     * and registers a new context from the supplier.
+     *
+     * @param <T>      The type of the {@link PipelineContext}.
+     * @param type     The class type under which the context is registered.
+     * @param supplier A function interface for creating a new context
+     *                 if one is not already registered under the given type.
+     * @return The registered or newly created context.
+     */
+    public <T extends PipelineContext> T getOrCreateContext(Class<T> type, Supplier<T> supplier) {
+        T c = getContext(type);
+        if (c == null) {
+            c = supplier.get();
+            registerContext(type, c);
+        }
+        return c;
+    }
+
+    /**
+     * Gets the pipeline context registered under the class or creates
+     * and registers a new context from the function.
+     *
+     * @param <T>      The type of the {@link PipelineContext}.
+     * @param type     The class type under which the context is registered.
+     * @param function A function interface for creating a new context, taking the {@code RenderManager} as an argument,
+     *                 if one is not already registered under the given type.
+     * @return The registered or newly created context.
+     */
+    public <T extends PipelineContext> T getOrCreateContext(Class<T> type, Function<RenderManager, T> function) {
+        T c = getContext(type);
+        if (c == null) {
+            c = function.apply(this);
+            registerContext(type, c);
+        }
+        return c;
+    }
+
+    /**
+     * Registers a pipeline context under the given class type.
+     * <p>
+     * If another context is already registered under the class, that
+     * context will be replaced by the given context.
+     *
+     * @param type    The class type under which the context is registered.
+     * @param context The context instance to register.
+     * @param <T>     The type of the {@link PipelineContext}.
+     */
+    public <T extends PipelineContext> void registerContext(Class<T> type, T context) {
+        assert type != null;
+        if (context == null) {
+            throw new NullPointerException("Context to register cannot be null.");
+        }
+        contexts.put(type, context);
+    }
+
+    /**
+     * Gets the application profiler.
+     *
+     * @return The {@link AppProfiler} instance, or null if none is set.
+     */
+    public AppProfiler getProfiler() {
+        return prof;
     }
 
     /**
@@ -296,6 +441,7 @@ public class RenderManager {
      */
     public ViewPort createPreView(String viewName, Camera cam) {
         ViewPort vp = new ViewPort(viewName, cam);
+        applyDefaultFramebufferSize(vp);
         preViewPorts.add(vp);
         return vp;
     }
@@ -312,6 +458,7 @@ public class RenderManager {
      */
     public ViewPort createMainView(String viewName, Camera cam) {
         ViewPort vp = new ViewPort(viewName, cam);
+        applyDefaultFramebufferSize(vp);
         viewPorts.add(vp);
         return vp;
     }
@@ -327,11 +474,19 @@ public class RenderManager {
      */
     public ViewPort createPostView(String viewName, Camera cam) {
         ViewPort vp = new ViewPort(viewName, cam);
+        applyDefaultFramebufferSize(vp);
         postViewPorts.add(vp);
         return vp;
     }
 
+    private void applyDefaultFramebufferSize(ViewPort vp) {
+        if (defaultFramebufferWidth > 0 && defaultFramebufferHeight > 0) {
+            vp.setRenderTargetSize(defaultFramebufferWidth, defaultFramebufferHeight);
+        }
+    }
+
     private void notifyReshape(ViewPort vp, int w, int h) {
+        vp.setRenderTargetSize(w, h);
         List<SceneProcessor> processors = vp.getProcessors();
         for (SceneProcessor proc : processors) {
             if (!proc.isInitialized()) {
@@ -342,6 +497,7 @@ public class RenderManager {
         }
     }
 
+    @Deprecated
     private void notifyRescale(ViewPort vp, float x, float y) {
         List<SceneProcessor> processors = vp.getProcessors();
         for (SceneProcessor proc : processors) {
@@ -362,41 +518,70 @@ public class RenderManager {
      * @param h the new height (in pixels)
      */
     public void notifyReshape(int w, int h) {
-        for (ViewPort vp : preViewPorts) {
-            if (vp.getOutputFrameBuffer() == null) {
-                Camera cam = vp.getCamera();
-                cam.resize(w, h, true);
-            }
-            notifyReshape(vp, w, h);
-        }
+        notifyReshape(w, h, w, h);
+    }
+
+    /**
+     * Internal use only.
+     * Updates logical on-screen camera sizes while keeping the physical size of
+     * the default framebuffer available for viewport and post-processing work.
+     *
+     * @param logicalWidth the logical application width
+     * @param logicalHeight the logical application height
+     * @param framebufferWidth the physical default framebuffer width
+     * @param framebufferHeight the physical default framebuffer height
+     */
+    public void notifyReshape(int logicalWidth, int logicalHeight, int framebufferWidth, int framebufferHeight) {
+        prevCam = null;
+        int surfaceWidth = Math.max(framebufferWidth, 1);
+        int surfaceHeight = Math.max(framebufferHeight, 1);
+        defaultFramebufferWidth = surfaceWidth;
+        defaultFramebufferHeight = surfaceHeight;
+        reshapeViewPorts(preViewPorts, logicalWidth, logicalHeight, surfaceWidth, surfaceHeight);
+        reshapeViewPorts(viewPorts, logicalWidth, logicalHeight, surfaceWidth, surfaceHeight);
+        reshapeViewPorts(postViewPorts, logicalWidth, logicalHeight, surfaceWidth, surfaceHeight);
+    }
+
+    private void reshapeViewPorts(List<ViewPort> viewPorts, int logicalWidth, int logicalHeight,
+                                  int surfaceWidth, int surfaceHeight) {
         for (ViewPort vp : viewPorts) {
-            if (vp.getOutputFrameBuffer() == null) {
+            FrameBuffer frameBuffer = vp.getOutputFrameBuffer();
+            if (vp.isResizeWithDefaultFramebuffer() || frameBuffer == null) {
                 Camera cam = vp.getCamera();
-                cam.resize(w, h, true);
+                cam.resize(logicalWidth, logicalHeight, true);
+                notifyReshape(vp, surfaceWidth, surfaceHeight);
+            } else {
+                notifyReshape(vp, getFrameBufferWidth(frameBuffer, logicalWidth),
+                        getFrameBufferHeight(frameBuffer, logicalHeight));
             }
-            notifyReshape(vp, w, h);
         }
-        for (ViewPort vp : postViewPorts) {
-            if (vp.getOutputFrameBuffer() == null) {
-                Camera cam = vp.getCamera();
-                cam.resize(w, h, true);
-            }
-            notifyReshape(vp, w, h);
-        }
+    }
+
+    private int getFrameBufferWidth(FrameBuffer frameBuffer, int fallbackWidth) {
+        return frameBuffer.getWidth() > 0 ? frameBuffer.getWidth() : fallbackWidth;
+    }
+
+    private int getFrameBufferHeight(FrameBuffer frameBuffer, int fallbackHeight) {
+        return frameBuffer.getHeight() > 0 ? frameBuffer.getHeight() : fallbackHeight;
     }
 
     /**
      * Internal use only.
      * Updates the scale of all on-screen ViewPorts
      *
+     * @deprecated Display scale changes are handled by {@link #notifyReshape(int, int, int, int)}
+     * using logical and framebuffer sizes. Built-in contexts no longer call
+     * this method.
+     *
      * @param x the new horizontal scale
      * @param y the new vertical scale
      */
+    @Deprecated
     public void notifyRescale(float x, float y) {
         for (ViewPort vp : preViewPorts) {
             notifyRescale(vp, x, y);
         }
-        for (ViewPort vp : viewPorts) {        
+        for (ViewPort vp : viewPorts) {
             notifyRescale(vp, x, y);
         }
         for (ViewPort vp : postViewPorts) {
@@ -405,16 +590,22 @@ public class RenderManager {
     }
 
     /**
-     * Sets the material to use to render all future objects.
-     * This overrides the material set on the geometry and renders
-     * with the provided material instead.
-     * Use null to clear the material and return renderer to normal
-     * functionality.
+     * Sets a material that will be forced on all rendered geometries.
+     * This can be used for debugging (e.g., solid color) or special effects.
      *
-     * @param mat The forced material to set, or null to return to normal
+     * @param forcedMaterial The material to force, or null to disable forcing.
      */
-    public void setForcedMaterial(Material mat) {
-        forcedMaterial = mat;
+    public void setForcedMaterial(Material forcedMaterial) {
+        this.forcedMaterial = forcedMaterial;
+    }
+
+    /**
+     * Gets the forced material that overrides materials set on geometries.
+     *
+     * @return The forced {@link Material}, or null if no material is forced.
+     */
+    public Material getForcedMaterial() {
+        return forcedMaterial;
     }
 
     /**
@@ -462,10 +653,9 @@ public class RenderManager {
     }
 
     /**
-     * Returns the forced technique name set.
+     * Returns the name of the forced technique.
      *
-     * @return the forced technique name set.
-     *
+     * @return The name of the forced technique, or null if none is forced.
      * @see #setForcedTechnique(java.lang.String)
      */
     public String getForcedTechnique() {
@@ -481,9 +671,7 @@ public class RenderManager {
      * If a forced material is not set and the forced technique name cannot
      * be found on the material, the geometry will <em>not</em> be rendered.
      *
-     * @param forcedTechnique The forced technique name to use, set to null
-     *     to return to normal functionality.
-     *
+     * @param forcedTechnique The technique to force, or null to disable forcing.
      * @see #renderGeometry(com.jme3.scene.Geometry)
      */
     public void setForcedTechnique(String forcedTechnique) {
@@ -492,13 +680,12 @@ public class RenderManager {
 
     /**
      * Adds a forced material parameter to use when rendering geometries.
-     *
-     * <p>The provided parameter takes precedence over parameters set on the
+     * <p>
+     * The provided parameter takes precedence over parameters set on the
      * material or any overrides that exist in the scene graph that have the
      * same name.
      *
-     * @param override The override to add
-     * @see MatParamOverride
+     * @param override The material parameter override to add.
      * @see #removeForcedMatParam(com.jme3.material.MatParamOverride)
      */
     public void addForcedMatParam(MatParamOverride override) {
@@ -506,9 +693,9 @@ public class RenderManager {
     }
 
     /**
-     * Removes a forced material parameter previously added.
+     * Removes a material parameter override.
      *
-     * @param override The override to remove.
+     * @param override The material parameter override to remove.
      * @see #addForcedMatParam(com.jme3.material.MatParamOverride)
      */
     public void removeForcedMatParam(MatParamOverride override) {
@@ -622,6 +809,49 @@ public class RenderManager {
      * @see com.jme3.material.Material#render(com.jme3.scene.Geometry, com.jme3.renderer.RenderManager)
      */
     public void renderGeometry(Geometry geom) {
+
+        if (renderFilter != null && !renderFilter.test(geom)) {
+            return;
+        }
+
+        LightList lightList = geom.getWorldLightList();
+        if (lightFilter != null) {
+            filteredLightList.clear();
+            lightFilter.filterLights(geom, filteredLightList);
+            lightList = filteredLightList;
+        }
+
+        renderGeometry(geom, lightList);
+    }
+
+    /**
+     * Auto-scale singlePassLightBatchSize exponentially (powers of 2) up to maxSinglePassLightBatchSize only
+     * when a tecnique needs it
+     * 
+     * @param tech
+     * @param nLights
+     */
+    private void maybeResizeLightBatch(TechniqueDef tech, int nLights) {
+        boolean isSPL = tech.getLightMode() == TechniqueDef.LightMode.SinglePass || tech.getLightMode() == TechniqueDef.LightMode.SinglePassAndImageBased;
+        if (isSPL && nLights > singlePassLightBatchSize && singlePassLightBatchSize < maxSinglePassLightBatchSize) {
+            singlePassLightBatchSize = Math.min(FastMath.nearestPowerOfTwo(nLights), maxSinglePassLightBatchSize);
+        }
+    }
+
+    /**
+     * Renders a single {@link Geometry} with a specific list of lights.
+     * This method applies the world transform, handles forced materials and techniques,
+     * and manages the `BoundDrawBuffer` parameter for multi-target frame buffers.
+     *
+     * @param geom The {@link Geometry} to render.
+     * @param lightList The {@link LightList} containing the lights that affect this geometry.
+     */
+    public void renderGeometry(Geometry geom, LightList lightList) {
+
+        if (renderFilter != null && !renderFilter.test(geom)) {
+            return;
+        }
+
         this.renderer.pushDebugGroup(geom.getName());
         if (geom.isIgnoreTransform()) {
             setWorldMatrix(Matrix4f.IDENTITY);
@@ -629,13 +859,11 @@ public class RenderManager {
             setWorldMatrix(geom.getWorldMatrix());
         }
 
-        // Perform light filtering if we have a light filter.
-        LightList lightList = geom.getWorldLightList();
-
-        if (lightFilter != null) {
-            filteredLightList.clear();
-            lightFilter.filterLights(geom, filteredLightList);
-            lightList = filteredLightList;
+        // Use material override to pass the current target index (used in api such as GL ES
+        // that do not support glDrawBuffer)
+        FrameBuffer currentFb = this.renderer.getCurrentFrameBuffer();
+        if (currentFb != null && !currentFb.isMultiTarget()) {
+            this.boundDrawBufferId.setValue(currentFb.getTargetIndex());
         }
 
         Material material = geom.getMaterial();
@@ -658,11 +886,14 @@ public class RenderManager {
                 RenderState tmpRs = forcedRenderState;
                 if (geom.getMaterial().getActiveTechnique().getDef().getForcedRenderState() != null) {
                     //forcing forced technique renderState
-                    forcedRenderState
-                            = geom.getMaterial().getActiveTechnique().getDef().getForcedRenderState();
+                    forcedRenderState = geom.getMaterial().getActiveTechnique().getDef().getForcedRenderState();
                 }
+                
                 // use geometry's material
                 material.render(geom, lightList, this);
+                
+                // resize light batch if needed before rendering
+                maybeResizeLightBatch(geom.getMaterial().getActiveTechnique().getDef(), lightList.size());
                 material.selectTechnique(previousTechniqueName, this);
 
                 //restoring forcedRenderState
@@ -674,12 +905,19 @@ public class RenderManager {
             } else if (forcedMaterial != null) {
                 // use forced material
                 forcedMaterial.render(geom, lightList, this);
+
+                // resize light batch if needed before rendering
+                maybeResizeLightBatch(forcedMaterial.getActiveTechnique().getDef(), lightList.size());
             }
         } else if (forcedMaterial != null) {
             // use forced material
             forcedMaterial.render(geom, lightList, this);
+            // resize light batch if needed before rendering
+            maybeResizeLightBatch(forcedMaterial.getActiveTechnique().getDef(), lightList.size());
         } else {
             material.render(geom, lightList, this);
+            // resize light batch if needed before rendering
+            maybeResizeLightBatch(geom.getMaterial().getActiveTechnique().getDef(), lightList.size());
         }
         this.renderer.popDebugGroup();
     }
@@ -723,7 +961,7 @@ public class RenderManager {
                 preloadScene(children.get(i));
             }
         } else if (scene instanceof Geometry) {
-            // add to the render queue
+            // addUserEvent to the render queue
             Geometry gm = (Geometry) scene;
             if (gm.getMaterial() == null) {
                 throw new IllegalStateException("No material is set for Geometry: " + gm.getName());
@@ -773,10 +1011,10 @@ public class RenderManager {
      *     contain the flattened scene graph.
      */
     public void renderScene(Spatial scene, ViewPort vp) {
-        //reset of the camera plane state for proper culling
-        //(must be 0 for the first note of the scene to be rendered)
+        // reset of the camera plane state for proper culling
+        // (must be 0 for the first note of the scene to be rendered)
         vp.getCamera().setPlaneState(0);
-        //rendering the scene
+        // queue the scene for rendering
         renderSubScene(scene, vp);
     }
 
@@ -787,12 +1025,10 @@ public class RenderManager {
      * @param vp the ViewPort to render in (not null)
      */
     private void renderSubScene(Spatial scene, ViewPort vp) {
-
-        // check culling first.
+        // check culling first
         if (!scene.checkCulling(vp.getCamera())) {
             return;
         }
-
         scene.runControlRender(this, vp);
         if (scene instanceof Node) {
             // Recurse for all children
@@ -806,12 +1042,11 @@ public class RenderManager {
                 renderSubScene(children.get(i), vp);
             }
         } else if (scene instanceof Geometry) {
-            // add to the render queue
+            // addUserEvent to the render queue
             Geometry gm = (Geometry) scene;
             if (gm.getMaterial() == null) {
                 throw new IllegalStateException("No material is set for Geometry: " + gm.getName());
             }
-
             vp.getQueue().addToQueue(gm, scene.getQueueBucket());
         }
     }
@@ -909,6 +1144,11 @@ public class RenderManager {
     /**
      * Returns the number of lights used for each pass when the light mode is single pass.
      *
+     * <p>
+     * This value is automatically scaled up (in powers of two, up to
+     * {@link #getMaxSinglePassLightBatchSize()}) during rendering whenever a geometry has more lights than
+     * the current batch size.
+     *
      * @return the number of lights.
      */
     public int getSinglePassLightBatchSize() {
@@ -916,15 +1156,68 @@ public class RenderManager {
     }
 
     /**
-     * Sets the number of lights to use for each pass when the light mode is single pass.
+     * Sets the number of lights to use for each pass when the light mode is single pass, and simultaneously
+     * sets the maximum batch size to the same value.
      *
-     * @param singlePassLightBatchSize the number of lights.
+     * <p>
+     * This effectively pins the batch size and disables the automatic scaling, which is useful when you know
+     * in advance how many lights your scene uses.
+     *
+     * <p>
+     * To set only the upper limit while still allowing automatic scaling, use
+     * {@link #setMaxSinglePassLightBatchSize(int)} instead.
+     *
+     * @param singlePassLightBatchSize the number of lights (minimum 1).
      */
     public void setSinglePassLightBatchSize(int singlePassLightBatchSize) {
-        // Ensure the batch size is no less than 1
-        this.singlePassLightBatchSize = singlePassLightBatchSize < 1 ? 1 : singlePassLightBatchSize;
+        this.singlePassLightBatchSize = Math.max(singlePassLightBatchSize, 1);
+        this.maxSinglePassLightBatchSize = this.singlePassLightBatchSize;
     }
 
+    /**
+     * Returns the maximum number of lights allowed in a single pass batch.
+     *
+     * <p>
+     * The batch size will never be auto-scaled beyond this value. 
+     *
+     * @return the maximum single pass light batch size.
+     */
+    public int getMaxSinglePassLightBatchSize() {
+        return maxSinglePassLightBatchSize;
+    }
+
+    /**
+     * Sets the maximum number of lights allowed in a single pass batch.
+     *
+     * <p>
+     * The requested value is clamped to a hardware-safe upper bound.
+     *
+     * <p>
+     * If the current {@link #getSinglePassLightBatchSize() batch size} exceeds the new maximum, it is clamped
+     * down to the new maximum. Otherwise the current batch size is left unchanged and will continue to
+     * auto-scale up to the new limit.
+     *
+     * @param maxSinglePassLightBatchSize    the maximum number of lights (minimum 1).
+     */
+    public void setMaxSinglePassLightBatchSize(int maxSinglePassLightBatchSize) {
+        this.maxSinglePassLightBatchSize = Math.max(maxSinglePassLightBatchSize, 1);
+        // Clamp to a hardware-safe value.
+        Integer fragUniformVecs = renderer.getLimits().get(Limits.FragmentUniformVectors);
+        if (fragUniformVecs != null && fragUniformVecs > 0) {
+            int reservedUniforms = Math.min(Math.max(fragUniformVecs / RESERVED_UNIFORM_FRACTION, 1), RESERVED_UNIFORMS_MAX);
+            int maxBatchForHardware = Math.max((fragUniformVecs - reservedUniforms) / VEC4_UNIFORMS_PER_LIGHT, 1);
+            if (this.maxSinglePassLightBatchSize > 16 && maxBatchForHardware < 16) {
+                logger.log(Level.WARNING,
+                        "setMaxSinglePassLightBatchSize({0}) was requested but hardware only supports"
+                                + " {1} lights per pass (FragmentUniformVectors={2}); clamping to {1}.",
+                        new Object[] { maxSinglePassLightBatchSize, maxBatchForHardware, fragUniformVecs });
+            }
+            this.maxSinglePassLightBatchSize = Math.min(this.maxSinglePassLightBatchSize, maxBatchForHardware);
+        }
+        if (singlePassLightBatchSize > this.maxSinglePassLightBatchSize) {
+            singlePassLightBatchSize = this.maxSinglePassLightBatchSize;
+        }
+    }
 
     /**
      * Renders the given viewport queues.
@@ -957,9 +1250,7 @@ public class RenderManager {
         if (prof != null) {
             prof.vpStep(VpStep.RenderBucket, vp, Bucket.Opaque);
         }
-        this.renderer.pushDebugGroup(Bucket.Opaque.name());
         rq.renderQueue(Bucket.Opaque, this, cam, flush);
-        this.renderer.popDebugGroup();
 
         // render the sky, with depth range set to the farthest
         if (!rq.isQueueEmpty(Bucket.Sky)) {
@@ -967,12 +1258,9 @@ public class RenderManager {
                 prof.vpStep(VpStep.RenderBucket, vp, Bucket.Sky);
             }
             renderer.setDepthRange(1, 1);
-            this.renderer.pushDebugGroup(Bucket.Sky.name());
             rq.renderQueue(Bucket.Sky, this, cam, flush);
-            this.renderer.popDebugGroup();
             depthRangeChanged = true;
         }
-
 
         // transparent objects are last because they require blending with the
         // rest of the scene's objects. Consequently, they are sorted
@@ -985,9 +1273,7 @@ public class RenderManager {
                 renderer.setDepthRange(0, 1);
                 depthRangeChanged = false;
             }
-            this.renderer.pushDebugGroup(Bucket.Transparent.name());
             rq.renderQueue(Bucket.Transparent, this, cam, flush);
-            this.renderer.popDebugGroup();
         }
 
         if (!rq.isQueueEmpty(Bucket.Gui)) {
@@ -995,11 +1281,9 @@ public class RenderManager {
                 prof.vpStep(VpStep.RenderBucket, vp, Bucket.Gui);
             }
             renderer.setDepthRange(0, 0);
-            setCamera(cam, true);
-            this.renderer.pushDebugGroup(Bucket.Gui.name());
+            setCamera(cam, true, vp.getRenderTargetWidth(), vp.getRenderTargetHeight());
             rq.renderQueue(Bucket.Gui, this, cam, flush);
-            this.renderer.popDebugGroup();
-            setCamera(cam, false);
+            setCamera(cam, false, vp.getRenderTargetWidth(), vp.getRenderTargetHeight());
             depthRangeChanged = true;
         }
 
@@ -1032,20 +1316,23 @@ public class RenderManager {
         }
     }
 
-    private void setViewPort(Camera cam) {
-        // this will make sure to update viewport only if needed
-        if (cam != prevCam || cam.isViewportChanged()) {
-            viewX      = (int) (cam.getViewPortLeft() * cam.getWidth());
-            viewY      = (int) (cam.getViewPortBottom() * cam.getHeight());
-            int viewX2 = (int) (cam.getViewPortRight() * cam.getWidth());
-            int viewY2 = (int) (cam.getViewPortTop() * cam.getHeight());
-            viewWidth  = viewX2 - viewX;
-            viewHeight = viewY2 - viewY;
+    private void setViewPort(Camera cam, int surfaceWidth, int surfaceHeight) {
+        // this will make sure to clearReservations viewport only if needed
+        if (cam != prevCam || cam.isViewportChanged()
+                || surfaceWidth != prevViewportWidth || surfaceHeight != prevViewportHeight) {
+            int viewX  = (int) (cam.getViewPortLeft() * surfaceWidth);
+            int viewY  = (int) (cam.getViewPortBottom() * surfaceHeight);
+            int viewX2 = (int) (cam.getViewPortRight() * surfaceWidth);
+            int viewY2 = (int) (cam.getViewPortTop() * surfaceHeight);
+            int viewWidth  = viewX2 - viewX;
+            int viewHeight = viewY2 - viewY;
             uniformBindingManager.setViewPort(viewX, viewY, viewWidth, viewHeight);
             renderer.setViewPort(viewX, viewY, viewWidth, viewHeight);
             renderer.setClipRect(viewX, viewY, viewWidth, viewHeight);
             cam.clearViewportChanged();
             prevCam = cam;
+            prevViewportWidth = surfaceWidth;
+            prevViewportHeight = surfaceHeight;
 
 //            float translateX = viewWidth == viewX ? 0 : -(viewWidth + viewX) / (viewWidth - viewX);
 //            float translateY = viewHeight == viewY ? 0 : -(viewHeight + viewY) / (viewHeight - viewY);
@@ -1089,11 +1376,28 @@ public class RenderManager {
      *     false if to use the camera's view and projection matrices.
      */
     public void setCamera(Camera cam, boolean ortho) {
+        setCamera(cam, ortho, cam.getWidth(), cam.getHeight());
+    }
+
+    /**
+     * Sets the camera while applying its normalized viewport to an explicit
+     * render-target size.
+     *
+     * <p>This overload is intended for rendering paths where camera dimensions
+     * are logical coordinates but the framebuffer uses a different physical
+     * size, such as HiDPI, supersampling, and post-processing.</p>
+     *
+     * @param cam the camera to set
+     * @param ortho true to use GUI orthographic projection
+     * @param targetWidth physical render-target width
+     * @param targetHeight physical render-target height
+     */
+    public void setCamera(Camera cam, boolean ortho, int targetWidth, int targetHeight) {
         // Tell the light filter which camera to use for filtering.
         if (lightFilter != null) {
             lightFilter.setCamera(cam);
         }
-        setViewPort(cam);
+        setViewPort(cam, targetWidth, targetHeight);
         setViewProjection(cam, ortho);
     }
 
@@ -1106,7 +1410,7 @@ public class RenderManager {
      * @see #renderViewPort(com.jme3.renderer.ViewPort, float)
      */
     public void renderViewPortRaw(ViewPort vp) {
-        setCamera(vp.getCamera(), false);
+        setCamera(vp.getCamera(), false, vp.getRenderTargetWidth(), vp.getRenderTargetHeight());
         List<Spatial> scenes = vp.getScenes();
         for (int i = scenes.size() - 1; i >= 0; i--) {
             renderScene(scenes.get(i), vp);
@@ -1115,44 +1419,29 @@ public class RenderManager {
     }
 
     /**
-     * Renders the {@link ViewPort}.
+     * Applies the ViewPort's Camera and FrameBuffer in preparation
+     * for rendering.
      *
-     * <p>If the ViewPort is {@link ViewPort#isEnabled() disabled}, this method
-     * returns immediately. Otherwise, the ViewPort is rendered by
-     * the following process:<br>
-     * <ul>
-     * <li>All {@link SceneProcessor scene processors} that are attached
-     * to the ViewPort are {@link SceneProcessor#initialize(com.jme3.renderer.RenderManager,
-     * com.jme3.renderer.ViewPort) initialized}.
-     * </li>
-     * <li>The SceneProcessors' {@link SceneProcessor#preFrame(float) } method
-     * is called.</li>
-     * <li>The ViewPort's {@link ViewPort#getOutputFrameBuffer() output framebuffer}
-     * is set on the Renderer</li>
-     * <li>The camera is set on the renderer, including its view port parameters.
-     * (see {@link #setCamera(com.jme3.renderer.Camera, boolean) })</li>
-     * <li>Any buffers that the ViewPort requests to be cleared are cleared
-     * and the {@link ViewPort#getBackgroundColor() background color} is set</li>
-     * <li>Every scene that is attached to the ViewPort is flattened into
-     * the ViewPort's render queue
-     * (see {@link #renderViewPortQueues(com.jme3.renderer.ViewPort, boolean) })
-     * </li>
-     * <li>The SceneProcessors' {@link SceneProcessor#postQueue(com.jme3.renderer.queue.RenderQueue) }
-     * method is called.</li>
-     * <li>The render queue is sorted and then flushed, sending
-     * rendering commands to the underlying Renderer implementation.
-     * (see {@link #flushQueue(com.jme3.renderer.ViewPort) })</li>
-     * <li>The SceneProcessors' {@link SceneProcessor#postFrame(com.jme3.texture.FrameBuffer) }
-     * method is called.</li>
-     * <li>The translucent queue of the ViewPort is sorted and then flushed
-     * (see {@link #renderTranslucentQueue(com.jme3.renderer.ViewPort) })</li>
-     * <li>If any objects remained in the render queue, they are removed
-     * from the queue. This is generally objects added to the
-     * {@link RenderQueue#renderQueue(com.jme3.renderer.queue.RenderQueue.Bucket,
-     * com.jme3.renderer.RenderManager, com.jme3.renderer.Camera)
-     * shadow queue}
-     * which were not rendered because of a missing shadow renderer.</li>
-     * </ul>
+     * @param vp The ViewPort to apply.
+     */
+    public void applyViewPort(ViewPort vp) {
+        renderer.setFrameBuffer(vp.getOutputFrameBuffer());
+        setCamera(vp.getCamera(), false, vp.getRenderTargetWidth(), vp.getRenderTargetHeight());
+        if (vp.isClearDepth() || vp.isClearColor() || vp.isClearStencil()) {
+            if (vp.isClearColor()) {
+                renderer.setBackgroundColor(vp.getBackgroundColor());
+            }
+            renderer.clearBuffers(vp.isClearColor(), vp.isClearDepth(), vp.isClearStencil());
+        }
+    }
+
+    /**
+     * Renders the {@link ViewPort} using the ViewPort's {@link RenderPipeline}.
+     * <p>
+     * If the ViewPort's RenderPipeline is null, the pipeline returned by
+     * {@link #getPipeline()} is used instead.
+     * <p>
+     * If the ViewPort is disabled, no rendering will occur.
      *
      * @param vp View port to render
      * @param tpf Time per frame value
@@ -1161,89 +1450,28 @@ public class RenderManager {
         if (!vp.isEnabled()) {
             return;
         }
-        if (prof != null) {
-            prof.vpStep(VpStep.BeginRender, vp, null);
+        RenderPipeline<? extends PipelineContext> pipeline = vp.getPipeline();
+        if (pipeline == null) {
+            pipeline = defaultPipeline;
+        }
+        renderViewPort(vp, tpf, pipeline);
+    }
+
+    private <T extends PipelineContext> void renderViewPort(ViewPort vp, float tpf, RenderPipeline<T> pipeline) {
+        T context = pipeline.fetchPipelineContext(this);
+        if (context == null) {
+            throw new NullPointerException("Failed to fetch pipeline context.");
+        }
+        if (!context.startViewPortRender(this, vp)) {
+            usedContexts.add(context);
+        }
+        if (!pipeline.hasRenderedThisFrame()) {
+            usedPipelines.add(pipeline);
+            pipeline.startRenderFrame(this);
         }
 
-        SafeArrayList<SceneProcessor> processors = vp.getProcessors();
-        if (processors.isEmpty()) {
-            processors = null;
-        }
-
-        if (processors != null) {
-            if (prof != null) {
-                prof.vpStep(VpStep.PreFrame, vp, null);
-            }
-            for (SceneProcessor proc : processors.getArray()) {
-                if (!proc.isInitialized()) {
-                    proc.initialize(this, vp);
-                }
-                proc.setProfiler(this.prof);
-                if (prof != null) {
-                    prof.spStep(SpStep.ProcPreFrame, proc.getClass().getSimpleName());
-                }
-                proc.preFrame(tpf);
-            }
-        }
-
-        renderer.setFrameBuffer(vp.getOutputFrameBuffer());
-        setCamera(vp.getCamera(), false);
-        if (vp.isClearDepth() || vp.isClearColor() || vp.isClearStencil()) {
-            if (vp.isClearColor()) {
-                renderer.setBackgroundColor(vp.getBackgroundColor());
-            }
-            renderer.clearBuffers(vp.isClearColor(),
-                    vp.isClearDepth(),
-                    vp.isClearStencil());
-        }
-
-        if (prof != null) {
-            prof.vpStep(VpStep.RenderScene, vp, null);
-        }
-        List<Spatial> scenes = vp.getScenes();
-        for (int i = scenes.size() - 1; i >= 0; i--) {
-            renderScene(scenes.get(i), vp);
-        }
-
-        if (processors != null) {
-            if (prof != null) {
-                prof.vpStep(VpStep.PostQueue, vp, null);
-            }
-            for (SceneProcessor proc : processors.getArray()) {
-                if (prof != null) {
-                    prof.spStep(SpStep.ProcPostQueue, proc.getClass().getSimpleName());
-                }
-                proc.postQueue(vp.getQueue());
-            }
-        }
-
-        if (prof != null) {
-            prof.vpStep(VpStep.FlushQueue, vp, null);
-        }
-        flushQueue(vp);
-
-        if (processors != null) {
-            if (prof != null) {
-                prof.vpStep(VpStep.PostFrame, vp, null);
-            }
-            for (SceneProcessor proc : processors.getArray()) {
-                if (prof != null) {
-                    prof.spStep(SpStep.ProcPostFrame, proc.getClass().getSimpleName());
-                }
-                proc.postFrame(vp.getOutputFrameBuffer());
-            }
-            if (prof != null) {
-                prof.vpStep(VpStep.ProcEndRender, vp, null);
-            }
-        }
-        //renders the translucent objects queue after processors have been rendered
-        renderTranslucentQueue(vp);
-        // clear any remaining spatials that were not rendered.
-        clearQueue(vp);
-
-        if (prof != null) {
-            prof.vpStep(VpStep.EndRender, vp, null);
-        }
+        pipeline.pipelineRender(this, context, vp, tpf);
+        context.endViewPortRender(this, vp);
     }
 
     /**
@@ -1297,5 +1525,63 @@ public class RenderManager {
                 renderViewPort(vp, tpf);
             }
         }
+
+        // cleanup for used render pipelines and pipeline contexts only
+        for (int i = 0; i < usedContexts.size(); i++) {
+            usedContexts.get(i).endContextRenderFrame(this);
+        }
+        for (RenderPipeline<?> p : usedPipelines) {
+            p.endRenderFrame(this);
+        }
+        usedContexts.clear();
+        usedPipelines.clear();
     }
+
+    /**
+     * Returns true if the draw buffer target id is passed to the shader.
+     *
+     * @return True if the draw buffer target id is passed to the shaders.
+     */
+    public boolean getPassDrawBufferTargetIdToShaders() {
+        return forcedOverrides.contains(boundDrawBufferId);
+    }
+
+    /**
+     * Enable or disable passing the draw buffer target id to the shaders. This
+     * is needed to handle FrameBuffer.setTargetIndex correctly in some
+     * backends. When enabled, a material parameter named "BoundDrawBuffer" of
+     * type Int will be added to forced material parameters.
+     *
+     * @param enable True to enable, false to disable (default is true)
+     */
+    public void setPassDrawBufferTargetIdToShaders(boolean enable) {
+        if (enable) {
+            if (!forcedOverrides.contains(boundDrawBufferId)) {
+                forcedOverrides.add(boundDrawBufferId);
+            }
+        } else {
+            forcedOverrides.remove(boundDrawBufferId);
+        }
+    }
+
+    /**
+     * Set a render filter. Every geometry will be tested against this filter
+     * before rendering and will only be rendered if the filter returns true.
+     * This allows for custom culling or selective rendering based on geometry properties.
+     *
+     * @param filter The render filter to apply, or null to remove any existing filter.
+     */
+    public void setRenderFilter(Predicate<Geometry> filter) {
+        renderFilter = filter;
+    }
+
+    /**
+     * Returns the render filter that the RenderManager is currently using.
+     *
+     * @return The currently active render filter, or null if no filter is set.
+     */
+    public Predicate<Geometry> getRenderFilter() {
+        return renderFilter;
+    }
+
 }

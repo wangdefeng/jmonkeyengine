@@ -40,6 +40,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.logging.Level;
@@ -57,7 +58,7 @@ import java.util.logging.Logger;
  */
 public class SavableClassUtil {
 
-    private final static HashMap<String, String> CLASS_REMAPPINGS = new HashMap<>();
+    private static final HashMap<String, String> CLASS_REMAPPINGS = new HashMap<>();
 
     private static void addRemapping(String oldClass, Class<? extends Savable> newClass) {
         CLASS_REMAPPINGS.put(oldClass, newClass.getName());
@@ -86,7 +87,7 @@ public class SavableClassUtil {
     private SavableClassUtil() {
     }
 
-    private static String remapClass(String className) throws ClassNotFoundException {
+    public static String remapClass(String className) {
         String result = CLASS_REMAPPINGS.get(className);
         if (result == null) {
             return className;
@@ -182,9 +183,38 @@ public class SavableClassUtil {
     public static Savable fromName(String className)
             throws ClassNotFoundException, IllegalAccessException,
             InstantiationException, InvocationTargetException {
-        className = remapClass(className);
+        return fromName(className, SavableClassFilter.ACCEPT_ALL);
+    }
 
-        Constructor noArgConstructor = findNoArgConstructor(className);
+    /**
+     * Creates a new Savable after checking the remapped class name against the
+     * supplied filter.
+     *
+     * @param className the class name to create.
+     * @param classFilter policy controlling whether the class may be loaded.
+     * @return the Savable instance of the class.
+     * @throws InstantiationException thrown if the class does not have an empty constructor.
+     * @throws IllegalAccessException thrown if the class is not accessible.
+     * @throws InvocationTargetException if the underlying constructor throws an exception
+     * @throws ClassNotFoundException thrown if the class name is not in the classpath.
+     * @throws SecurityException thrown if the filter rejects the class name.
+     */
+    public static Savable fromName(String className, SavableClassFilter classFilter) 
+        throws ClassNotFoundException, IllegalAccessException, InstantiationException, InvocationTargetException {
+        return fromName(className, classFilter, null);
+    }
+
+    public static Savable fromName(String className, SavableClassFilter classFilter, Collection<ClassLoader> additionalClassLoaders) 
+        throws ClassNotFoundException, IllegalAccessException, InstantiationException, InvocationTargetException {
+        className = remapClass(className);
+        if (classFilter == null) {
+            throw new NullPointerException("classFilter");
+        }
+        if (!classFilter.isAllowed(className)) {
+            throw new SecurityException("Savable class rejected by filter: " + className);
+        }
+
+        Constructor noArgConstructor = findNoArgConstructor(className, additionalClassLoaders);
         noArgConstructor.setAccessible(true);
         try {
             return (Savable) noArgConstructor.newInstance();
@@ -201,6 +231,11 @@ public class SavableClassUtil {
         }
     }
 
+
+    /**
+     * @deprecated use {@link #fromName(java.lang.String)} instead 
+     */
+    @Deprecated
     public static Savable fromName(String className, List<ClassLoader> loaders) throws InstantiationException,
             InvocationTargetException, NoSuchMethodException,
             IllegalAccessException, ClassNotFoundException, IOException {
@@ -211,6 +246,9 @@ public class SavableClassUtil {
         String newClassName = remapClass(className);
         synchronized (loaders) {
             for (ClassLoader classLoader : loaders) {
+                if (classLoader == null) {
+                    continue;
+                }
                 final Class<?> loadedClass;
                 try {
                     loadedClass = classLoader.loadClass(newClassName);
@@ -234,9 +272,35 @@ public class SavableClassUtil {
      * @return the pre-existing constructor (not null)
      */
     @SuppressWarnings("unchecked")
-    private static Constructor findNoArgConstructor(String className)
+    private static Constructor findNoArgConstructor(String className, Collection<ClassLoader> additionalClassLoaders)
             throws ClassNotFoundException, InstantiationException {
-        Class clazz = Class.forName(className);
+        Class clazz = null;
+        
+        try {
+            clazz = Class.forName(className);
+        } catch (ClassNotFoundException e) {
+            if (additionalClassLoaders != null) {
+                for (ClassLoader classLoader : additionalClassLoaders) {
+                    if (classLoader == null) {
+                        continue;
+                    }
+                    try {
+                        clazz = Class.forName(className, true, classLoader);
+                        break;
+                    } catch (ClassNotFoundException ex) {
+                        // ignore
+                    }
+                }
+            }
+            if (clazz == null) {
+                throw e;
+            }
+        }
+
+        if (!SavableClassUtil.isImplementingSavable(clazz)) {
+            throw new InstantiationException("Class " + className + " does not implement Savable.");
+        }
+
         Constructor result;
         try {
             result = clazz.getDeclaredConstructor();

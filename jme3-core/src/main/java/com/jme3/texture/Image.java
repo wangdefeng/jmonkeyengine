@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2022 jMonkeyEngine
+ * Copyright (c) 2009-2024 jMonkeyEngine
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -80,8 +80,8 @@ public class Image extends NativeObject implements Savable /*, Cloneable*/ {
         
         /**
          * half-precision floating-point grayscale/luminance.
-         * 
-         * Requires {@link Caps#FloatTexture}.
+         *
+         * Requires {@link Caps#HalfFloatTexture}.
          */
         Luminance16F(16,true),
         
@@ -102,8 +102,8 @@ public class Image extends NativeObject implements Savable /*, Cloneable*/ {
         
         /**
          * half-precision floating-point grayscale/luminance and alpha.
-         * 
-         * Requires {@link Caps#FloatTexture}.
+         *
+         * Requires {@link Caps#HalfFloatTexture}.
          */
         Luminance16FAlpha16F(32,true),
 
@@ -255,7 +255,7 @@ public class Image extends NativeObject implements Savable /*, Cloneable*/ {
          * but will be converted to {@link Format#RGB111110F} when sent
          * to the video hardware.
          * 
-         * Requires {@link Caps#FloatTexture} and {@link Caps#PackedFloatTexture}.
+         * Requires {@link Caps#HalfFloatTexture} and {@link Caps#PackedFloatTexture}.
          */
         RGB16F_to_RGB111110F(48,true),
         
@@ -271,7 +271,7 @@ public class Image extends NativeObject implements Savable /*, Cloneable*/ {
          * but will be converted to {@link Format#RGB9E5} when sent
          * to the video hardware.
          * 
-         * Requires {@link Caps#FloatTexture} and {@link Caps#SharedExponentTexture}.
+         * Requires {@link Caps#HalfFloatTexture} and {@link Caps#SharedExponentTexture}.
          */
         RGB16F_to_RGB9E5(48,true),
         
@@ -284,8 +284,8 @@ public class Image extends NativeObject implements Savable /*, Cloneable*/ {
         
         /**
          * half-precision floating point red, green, and blue.
-         * 
-         * Requires {@link Caps#FloatTexture}.
+         *
+         * Requires {@link Caps#HalfFloatTexture}.
          * May be supported for renderbuffers, but the OpenGL specification does not require it.
          */
         RGB16F(48,true),
@@ -293,13 +293,13 @@ public class Image extends NativeObject implements Savable /*, Cloneable*/ {
         /**
          * half-precision floating point red, green, blue, and alpha.
          * 
-         * Requires {@link Caps#FloatTexture}.
+         * Requires {@link Caps#HalfFloatTexture}.
          */
         RGBA16F(64,true),
         
         /**
          * single-precision floating point red, green, and blue.
-         * 
+         *
          * Requires {@link Caps#FloatTexture}.
          * May be supported for renderbuffers, but the OpenGL specification does not require it.
          */
@@ -307,7 +307,7 @@ public class Image extends NativeObject implements Savable /*, Cloneable*/ {
         
         /**
          * single-precision floating point red, green, blue and alpha.
-         * 
+         *
          * Requires {@link Caps#FloatTexture}.
          */
         RGBA32F(128,true),
@@ -330,6 +330,23 @@ public class Image extends NativeObject implements Savable /*, Cloneable*/ {
          * Requires {@link Caps#TextureCompressionETC1}.
          */
         ETC1(4, false, true, false),
+
+        /**
+         * Ericsson Texture Compression 2. Typically used on Android.
+         * Same as {@link #ETC1} but with alpha.
+         * 
+         * Requires {@link Caps#TextureCompressionETC2}.
+         */
+        ETC2(8, false, true, false),
+
+        /**
+         * Ericsson Texture Compression 2. Typically used on Android.
+         * Same as {@link #ETC2} but alpha can be either 1 or 0.
+         * 
+         * Requires {@link Caps#TextureCompressionETC2}.
+         */
+        ETC2_ALPHA1(4, false, true, false),
+
          
         /**
          * 8-bit signed int red.
@@ -490,13 +507,13 @@ public class Image extends NativeObject implements Savable /*, Cloneable*/ {
         /**
          * half-precision floating point red.
          * 
-         * Requires {@link Caps#FloatTexture}.
+         * Requires {@link Caps#HalfFloatTexture}.
          */
         R16F(16,true),
         
         /**
          * single-precision floating point red.
-         * 
+         *
          * Requires {@link Caps#FloatTexture}.
          */
         R32F(32,true),
@@ -504,7 +521,7 @@ public class Image extends NativeObject implements Savable /*, Cloneable*/ {
         /**
          * half-precision floating point red and green.
          * 
-         * Requires {@link Caps#FloatTexture}.
+         * Requires {@link Caps#HalfFloatTexture}.
          */
         RG16F(32,true),
         
@@ -698,7 +715,7 @@ public class Image extends NativeObject implements Savable /*, Cloneable*/ {
 
     @Override
     public long getUniqueId() {
-        return ((long)OBJTYPE_TEXTURE << 32) | ((long)id);
+        return ((long)OBJTYPE_TEXTURE << 32) | (0xffffffffL & (long)id);
     }
     
     /**
@@ -925,14 +942,19 @@ public class Image extends NativeObject implements Savable /*, Cloneable*/ {
      * into a multisample texture (on OpenGL3.1 and higher).
      */
     public void setMultiSamples(int multiSamples) {
-        if (multiSamples <= 0)
+        if (multiSamples <= 0) {
             throw new IllegalArgumentException("multiSamples must be > 0");
+        }
 
-        if (getData(0) != null)
-            throw new IllegalArgumentException("Cannot upload data as multisample texture");
+        if (multiSamples > 1) {
+            if (getData(0) != null) {
+                throw new IllegalArgumentException("Cannot upload data as multisample texture");
+            }
 
-        if (hasMipmaps())
-            throw new IllegalArgumentException("Multisample textures do not support mipmaps");
+            if (hasMipmaps()) {
+                throw new IllegalArgumentException("Multisample textures do not support mipmaps");
+            }
+        }
 
         this.multiSamples = multiSamples;
     }
@@ -1277,7 +1299,6 @@ public class Image extends NativeObject implements Savable /*, Cloneable*/ {
         multiSamples = capsule.readInt("multiSamples", 1);
         data = capsule.readByteBufferArrayList("data", null);
         colorSpace = capsule.readEnum("colorSpace", ColorSpace.class, null);
-
         if (mipMapSizes != null) {
             needGeneratedMips = false;
             mipsWereGenerated = true;
